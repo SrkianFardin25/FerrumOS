@@ -73,6 +73,13 @@ EXPECTED = [
     "FerrumOS: preemptive tasks both progressed OK",
     "FerrumOS: preemptive scheduler stopped cleanly OK",
     "unit-014 verified",
+    "FerrumOS: virtio-blk found at PCI",
+    "FerrumOS: virtio-blk MMIO identity mapped OK",
+    "FerrumOS: virtio-blk capacity 8192 sectors",
+    "FerrumOS: virtio-blk write sector 100 OK",
+    "FerrumOS: virtio-blk read sector 100 OK",
+    "FerrumOS: virtio-blk sector addressing OK",
+    "unit-015 verified",
 ]
 
 
@@ -91,6 +98,10 @@ def main():
         os.unlink(MONITOR_SOCK)
     if os.path.exists(SERIAL_LOG):
         os.unlink(SERIAL_LOG)
+    # Fresh 4 MiB raw disk for the virtio-blk driver (8192 sectors).
+    disk_img = os.path.join(ROOT, "target/disk.img")
+    with open(disk_img, "wb") as f:
+        f.truncate(4 * 1024 * 1024)
 
     proc = subprocess.Popen([
         "qemu-system-x86_64",
@@ -102,6 +113,8 @@ def main():
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         "-serial", f"file:{SERIAL_LOG}",
         "-monitor", f"unix:{MONITOR_SOCK},server,nowait",
+        "-drive", f"if=none,id=ferrumdisk,format=raw,file={disk_img}",
+        "-device", "virtio-blk-pci,drive=ferrumdisk,disable-legacy=on",
         "-device", "VGA,vgamem_mb=16",
         "-display", "vnc=:99",
     ])

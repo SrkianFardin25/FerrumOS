@@ -1845,6 +1845,675 @@ fn preemptive_scheduler_check() -> bool {
     }
 }
 
+/// Unit-015: virtio-blk disk driver — read and write disk sectors.
+///
+/// FerrumOS finds the virtio block device on the PCI bus (vendor
+/// 0x1AF4, device 0x1042 modern or 0x1001 transitional), walks its
+/// virtio PCI capabilities to the common/notify/device config
+/// regions, negotiates VIRTIO_F_VERSION_1, sets up split virtqueue 0
+/// and submits read/write requests by polling the used ring (no IRQ
+/// needed yet). Reference behaviour, as in the Linux virtio-blk
+/// driver and the virtio specification: capacity is reported in
+/// 512-byte sectors, a request chain is header + data + status, the
+/// device writes status 0 on success, and data written to one sector
+/// reads back byte-for-byte from that sector and no other.
+const VQ_SIZE: usize = 8;
+const VIRTQ_DESC_F_NEXT: u16 = 1;
+const VIRTQ_DESC_F_WRITE: u16 = 2;
+const BLK_SECTOR_SIZE: usize = 512;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VirtqDesc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+#[repr(C, align(16))]
+struct BlkDescTable([VirtqDesc; VQ_SIZE]);
+
+#[repr(C, align(16))]
+struct BlkAvailRing {
+    flags: u16,
+    idx: u16,
+    ring: [u16; VQ_SIZE],
+    used_event: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VirtqUsedElem {
+    id: u32,
+    len: u32,
+}
+
+#[repr(C, align(16))]
+struct BlkUsedRing {
+    flags: u16,
+    idx: u16,
+    ring: [VirtqUsedElem; VQ_SIZE],
+    avail_event: u16,
+}
+
+#[repr(C, align(16))]
+struct BlkRequest {
+    req_type: u32,
+    reserved: u32,
+    sector: u64,
+}
+
+#[repr(align(16))]
+struct BlkData([u8; BLK_SECTOR_SIZE]);
+
+static mut BLK_DESC: BlkDescTable = BlkDescTable(
+    [VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 }; VQ_SIZE],
+);
+static mut BLK_AVAIL: BlkAvailRing = BlkAvailRing {
+    flags: 0,
+    idx: 0,
+    ring: [0; VQ_SIZE],
+    used_event: 0,
+};
+static mut BLK_USED: BlkUsedRing = BlkUsedRing {
+    flags: 0,
+    idx: 0,
+    ring: [VirtqUsedElem { id: 0, len: 0 }; VQ_SIZE],
+    avail_event: 0,
+};
+static mut BLK_REQ: BlkRequest = BlkRequest { req_type: 0, reserved: 0, sector: 0 };
+static mut BLK_DATA: BlkData = BlkData([0; BLK_SECTOR_SIZE]);
+static mut BLK_STATUS: u8 = 0xFF;
+
+/// Write a 32-bit value to an x86 I/O port.
+///
+/// # Safety
+/// The caller must ensure `port` is a valid I/O port for the value written.
+unsafe fn outl(port: u16, value: u32) {
+    // SAFETY: caller guarantees the port; asm only touches dx/eax.
+    unsafe {
+        asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Read a 32-bit value from an x86 I/O port.
+///
+/// # Safety
+/// The caller must ensure `port` is a valid I/O port to read from.
+unsafe fn inl(port: u16) -> u32 {
+    let value: u32;
+    // SAFETY: caller guarantees the port; asm only touches dx/eax.
+    unsafe {
+        asm!("in eax, dx", out("eax") value, in("dx") port, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Read one 32-bit PCI configuration register (mechanism #1).
+///
+/// # Safety
+/// Bus/device/function must name a PCI function; the read itself has
+/// no side effects beyond the config-address latch.
+unsafe fn pci_config_read(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    let address = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((device as u32) << 11)
+        | ((function as u32) << 8)
+        | ((offset as u32) & 0xFC);
+    // SAFETY: 0xCF8/0xCFC are the standard PCI config ports.
+    unsafe {
+        outl(0xCF8, address);
+        inl(0xCFC)
+    }
+}
+
+/// Write one 32-bit PCI configuration register (mechanism #1).
+///
+/// # Safety
+/// Bus/device/function/offset must name a writable config register
+/// of a real device, and `value` must be valid for that register.
+unsafe fn pci_config_write(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    let address = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((device as u32) << 11)
+        | ((function as u32) << 8)
+        | ((offset as u32) & 0xFC);
+    // SAFETY: 0xCF8/0xCFC are the standard PCI config ports; the
+    // caller guarantees the target register and value.
+    unsafe {
+        outl(0xCF8, address);
+        outl(0xCFC, value);
+    }
+}
+
+/// Base address of a memory BAR, or None for an I/O or empty BAR.
+///
+/// # Safety
+/// Bus/device/function must name a real PCI function.
+unsafe fn pci_bar_base(bus: u8, device: u8, function: u8, bar: u8) -> Option<u64> {
+    // SAFETY: BAR registers live at config offsets 0x10..0x28.
+    unsafe {
+        let low = pci_config_read(bus, device, function, 0x10 + bar * 4);
+        if low & 1 != 0 || low == 0 {
+            return None; // I/O BAR or unassigned.
+        }
+        let mut base = (low & !0xF) as u64;
+        if (low >> 1) & 0x3 == 0x2 {
+            // 64-bit BAR: high half is the next register.
+            if bar >= 5 {
+                return None;
+            }
+            let high = pci_config_read(bus, device, function, 0x10 + (bar + 1) * 4);
+            base |= (high as u64) << 32;
+        }
+        if base == 0 {
+            None
+        } else {
+            Some(base)
+        }
+    }
+}
+
+/// A located virtio-blk device with queue 0 ready for requests.
+struct VirtioBlk {
+    common: u64,
+    notify: u64,
+    capacity_sectors: u64,
+    avail_idx: u16,
+    used_idx: u16,
+}
+
+/// Read a volatile MMIO register.
+///
+/// # Safety
+/// `address` must be a mapped device register of type `T`.
+unsafe fn mmio_read<T: Copy>(address: u64) -> T {
+    // SAFETY: caller guarantees the register address and type.
+    unsafe { (address as *const T).read_volatile() }
+}
+
+/// Write a volatile MMIO register.
+///
+/// # Safety
+/// `address` must be a mapped device register of type `T` and
+/// `value` must be valid for it.
+unsafe fn mmio_write<T>(address: u64, value: T) {
+    // SAFETY: caller guarantees the register address and value.
+    unsafe { (address as *mut T).write_volatile(value) }
+}
+
+// Common-configuration register offsets (virtio 1.x, PCI transport).
+const VIRTIO_COMMON_DEVICE_FEATURE_SELECT: u64 = 0;
+const VIRTIO_COMMON_DEVICE_FEATURE: u64 = 4;
+const VIRTIO_COMMON_DRIVER_FEATURE_SELECT: u64 = 8;
+const VIRTIO_COMMON_DRIVER_FEATURE: u64 = 12;
+const VIRTIO_COMMON_NUM_QUEUES: u64 = 18;
+const VIRTIO_COMMON_DEVICE_STATUS: u64 = 20;
+const VIRTIO_COMMON_QUEUE_SELECT: u64 = 22;
+const VIRTIO_COMMON_QUEUE_SIZE: u64 = 24;
+const VIRTIO_COMMON_QUEUE_MSIX_VECTOR: u64 = 26;
+const VIRTIO_COMMON_QUEUE_ENABLE: u64 = 28;
+const VIRTIO_COMMON_QUEUE_NOTIFY_OFF: u64 = 30;
+const VIRTIO_COMMON_QUEUE_DESC: u64 = 32;
+const VIRTIO_COMMON_QUEUE_AVAIL: u64 = 40;
+const VIRTIO_COMMON_QUEUE_USED: u64 = 48;
+
+// Device status bits.
+const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
+const VIRTIO_STATUS_DRIVER: u8 = 2;
+const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
+const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
+const VIRTIO_STATUS_FAILED: u8 = 128;
+
+static mut MMIO_PDPT: PageTable = PageTable::EMPTY;
+static mut MMIO_PD: PageTable = PageTable::EMPTY;
+static mut MMIO_MAPPED_BASE: u64 = 0;
+
+/// Identity-map the 1 GiB chunk containing a device MMIO address.
+///
+/// Unit-013 identity-maps the first 4 GiB; firmware may place a
+/// 64-bit PCI BAR far above that (OVMF on q35 uses 768 GiB), so the
+/// disk driver maps its own MMIO chunk into FerrumOS's page tables
+/// with 2 MiB huge pages and the cache-disable bit set, the same
+/// way Linux ioremaps a BAR. One extra chunk is supported; all
+/// virtio config regions of one device share a BAR, hence a chunk.
+///
+/// # Safety
+/// `address` must be a device MMIO address, not RAM: mapping RAM
+/// this way would alias it. Interrupts must be off.
+unsafe fn identity_map_mmio(address: u64) -> bool {
+    const GIB: u64 = 1 << 30;
+    const PAGE_CACHE_DISABLE: u64 = 1 << 4;
+    if address < 4 * GIB {
+        return true; // Already covered by the unit-013 identity map.
+    }
+    let chunk_base = address & !(GIB - 1);
+    // SAFETY: caller guarantees a device MMIO address and interrupts
+    // off; the tables written are FerrumOS statics, existing entries
+    // are never overwritten with a different target, and CR3 is
+    // reloaded so no stale translation survives.
+    unsafe {
+        let mapped_base = core::ptr::addr_of!(MMIO_MAPPED_BASE).read_volatile();
+        if mapped_base == chunk_base {
+            return true;
+        }
+        if mapped_base != 0 {
+            return false; // The one extra chunk is already used.
+        }
+        let pml4 = core::ptr::addr_of_mut!(PML4.entries) as *mut u64;
+        let pml4_index = ((address >> 39) & 0x1FF) as usize;
+        let pdpt_index = ((address >> 30) & 0x1FF) as usize;
+        let mmio_pdpt = core::ptr::addr_of_mut!(MMIO_PDPT.entries) as *mut u64;
+        let mmio_pd = core::ptr::addr_of_mut!(MMIO_PD.entries) as *mut u64;
+        let existing_pml4 = pml4.add(pml4_index).read_volatile();
+        if existing_pml4 != 0 && existing_pml4 & !0xFFF != mmio_pdpt as u64 {
+            return false; // Slot owned by another mapping (alias/test).
+        }
+        let existing_pdpt = mmio_pdpt.add(pdpt_index).read_volatile();
+        if existing_pdpt != 0 && existing_pdpt & !0xFFF != mmio_pd as u64 {
+            return false;
+        }
+        for i in 0..512usize {
+            let phys = chunk_base + (i as u64) * 2 * 1024 * 1024;
+            mmio_pd.add(i).write_volatile(
+                phys | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE | PAGE_CACHE_DISABLE,
+            );
+        }
+        mmio_pdpt
+            .add(pdpt_index)
+            .write_volatile(mmio_pd as u64 | PAGE_PRESENT | PAGE_WRITABLE);
+        pml4.add(pml4_index)
+            .write_volatile(mmio_pdpt as u64 | PAGE_PRESENT | PAGE_WRITABLE);
+        core::ptr::addr_of_mut!(MMIO_MAPPED_BASE).write_volatile(chunk_base);
+        // Flush stale translations, including any cached not-present
+        // entry for this chunk, by reloading CR3.
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+        true
+    }
+}
+
+/// Find and initialise the virtio-blk device. Returns None (after
+/// printing the reason) when no usable device is present.
+fn virtio_blk_init() -> Option<VirtioBlk> {
+    // SAFETY: PCI config reads are side-effect free; config writes
+    // below only set memory-space/bus-master enable on the found
+    // virtio-blk function. MMIO accesses go to the BAR regions the
+    // device itself advertises in its virtio capabilities, which the
+    // identity page tables map (checked to be below 4 GiB). The
+    // virtqueue buffers are FerrumOS statics, identity-mapped, so
+    // their virtual addresses are the physical addresses the device
+    // DMA-reads. Interrupts are off and this runs single-threaded.
+    unsafe {
+        // Scan the PCI bus for a virtio block device.
+        let mut found: Option<(u8, u8, u8)> = None;
+        'scan: for bus in 0..=255u16 {
+            for device in 0..32u8 {
+                for function in 0..8u8 {
+                    let id = pci_config_read(bus as u8, device, function, 0);
+                    let vendor = (id & 0xFFFF) as u16;
+                    let dev_id = (id >> 16) as u16;
+                    if vendor == 0x1AF4 && (dev_id == 0x1042 || dev_id == 0x1001) {
+                        found = Some((bus as u8, device, function));
+                        break 'scan;
+                    }
+                    if function == 0 && vendor == 0xFFFF {
+                        break; // No device in this slot.
+                    }
+                }
+            }
+        }
+        let (bus, device, function) = match found {
+            Some(slot) => slot,
+            None => {
+                serial_write("FerrumOS: virtio-blk device not found\n");
+                return None;
+            }
+        };
+        serial_write("FerrumOS: virtio-blk found at PCI ");
+        serial_write_u64(bus as u64);
+        serial_write(":");
+        serial_write_u64(device as u64);
+        serial_write(".");
+        serial_write_u64(function as u64);
+        serial_write("\n");
+
+        // Enable memory-space decoding and bus mastering (DMA).
+        let command_status = pci_config_read(bus, device, function, 0x04);
+        pci_config_write(
+            bus,
+            device,
+            function,
+            0x04,
+            (command_status & 0xFFFF) | 0x0006,
+        );
+
+        // Walk the capability list for the virtio config regions.
+        let mut common: Option<u64> = None;
+        let mut notify: Option<u64> = None;
+        let mut notify_multiplier: u32 = 0;
+        let mut device_cfg: Option<u64> = None;
+        let mut cap_ptr = (pci_config_read(bus, device, function, 0x34) & 0xFF) as u8;
+        let mut caps_seen = 0;
+        while cap_ptr != 0 && caps_seen < 64 {
+            caps_seen += 1;
+            let cap = pci_config_read(bus, device, function, cap_ptr);
+            let cap_id = (cap & 0xFF) as u8;
+            let next = ((cap >> 8) & 0xFF) as u8;
+            if cap_id == 0x09 {
+                // Vendor-specific: virtio capability structure.
+                let cfg_type = ((cap >> 24) & 0xFF) as u8;
+                let bar = (pci_config_read(bus, device, function, cap_ptr + 4) & 0xFF) as u8;
+                let offset = pci_config_read(bus, device, function, cap_ptr + 8) as u64;
+                if let Some(base) = pci_bar_base(bus, device, function, bar) {
+                    match cfg_type {
+                        1 => common = Some(base + offset),
+                        2 => {
+                            notify = Some(base + offset);
+                            notify_multiplier =
+                                pci_config_read(bus, device, function, cap_ptr + 16);
+                        }
+                        4 => device_cfg = Some(base + offset),
+                        _ => {}
+                    }
+                }
+            }
+            cap_ptr = next;
+        }
+        let (common, notify_base, device_cfg) = match (common, notify, device_cfg) {
+            (Some(c), Some(n), Some(d)) => (c, n, d),
+            _ => {
+                serial_write("FerrumOS: virtio-blk config regions missing\n");
+                return None;
+            }
+        };
+        serial_write("FerrumOS: virtio-blk MMIO common ");
+        serial_write_u64(common);
+        serial_write(" notify ");
+        serial_write_u64(notify_base);
+        serial_write(" device ");
+        serial_write_u64(device_cfg);
+        serial_write("\n");
+        // Map the MMIO chunk(s) before touching any register.
+        if !identity_map_mmio(common)
+            || !identity_map_mmio(notify_base)
+            || !identity_map_mmio(device_cfg)
+        {
+            serial_write("FerrumOS: virtio-blk MMIO mapping failed\n");
+            return None;
+        }
+        serial_write("FerrumOS: virtio-blk MMIO identity mapped OK\n");
+
+        // Reset, then ACKNOWLEDGE + DRIVER.
+        mmio_write::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS, 0);
+        let mut spins = 0u64;
+        while mmio_read::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS) != 0 {
+            spins += 1;
+            if spins > 1_000_000 {
+                serial_write("FerrumOS: virtio-blk reset timeout\n");
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+        mmio_write::<u8>(
+            common + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
+        );
+
+        // Feature negotiation: require VIRTIO_F_VERSION_1 (bit 32),
+        // accept no optional features.
+        mmio_write::<u32>(common + VIRTIO_COMMON_DEVICE_FEATURE_SELECT, 1);
+        let features_high = mmio_read::<u32>(common + VIRTIO_COMMON_DEVICE_FEATURE);
+        if features_high & 1 == 0 {
+            serial_write("FerrumOS: virtio-blk VERSION_1 not offered\n");
+            mmio_write::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED);
+            return None;
+        }
+        mmio_write::<u32>(common + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 0);
+        mmio_write::<u32>(common + VIRTIO_COMMON_DRIVER_FEATURE, 0);
+        mmio_write::<u32>(common + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 1);
+        mmio_write::<u32>(common + VIRTIO_COMMON_DRIVER_FEATURE, 1);
+        mmio_write::<u8>(
+            common + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
+        );
+        let status = mmio_read::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS);
+        if status & VIRTIO_STATUS_FEATURES_OK == 0 {
+            serial_write("FerrumOS: virtio-blk FEATURES_OK rejected\n");
+            mmio_write::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED);
+            return None;
+        }
+
+        // Set up virtqueue 0.
+        let num_queues = mmio_read::<u16>(common + VIRTIO_COMMON_NUM_QUEUES);
+        if num_queues == 0 {
+            serial_write("FerrumOS: virtio-blk has no queues\n");
+            return None;
+        }
+        mmio_write::<u16>(common + VIRTIO_COMMON_QUEUE_SELECT, 0);
+        let max_queue_size = mmio_read::<u16>(common + VIRTIO_COMMON_QUEUE_SIZE);
+        if max_queue_size == 0 {
+            serial_write("FerrumOS: virtio-blk queue 0 unavailable\n");
+            return None;
+        }
+        let queue_size = core::cmp::min(max_queue_size, VQ_SIZE as u16);
+        mmio_write::<u16>(common + VIRTIO_COMMON_QUEUE_SIZE, queue_size);
+        mmio_write::<u16>(common + VIRTIO_COMMON_QUEUE_MSIX_VECTOR, 0xFFFF);
+        let desc_addr = core::ptr::addr_of_mut!(BLK_DESC) as u64;
+        let avail_addr = core::ptr::addr_of_mut!(BLK_AVAIL) as u64;
+        let used_addr = core::ptr::addr_of_mut!(BLK_USED) as u64;
+        // Zero the rings before the device can see them; NO_INTERRUPT
+        // because this driver polls the used ring.
+        core::ptr::addr_of_mut!(BLK_AVAIL.flags).write_volatile(1);
+        core::ptr::addr_of_mut!(BLK_AVAIL.idx).write_volatile(0);
+        core::ptr::addr_of_mut!(BLK_USED.flags).write_volatile(0);
+        core::ptr::addr_of_mut!(BLK_USED.idx).write_volatile(0);
+        mmio_write::<u64>(common + VIRTIO_COMMON_QUEUE_DESC, desc_addr);
+        mmio_write::<u64>(common + VIRTIO_COMMON_QUEUE_AVAIL, avail_addr);
+        mmio_write::<u64>(common + VIRTIO_COMMON_QUEUE_USED, used_addr);
+        let notify_off = mmio_read::<u16>(common + VIRTIO_COMMON_QUEUE_NOTIFY_OFF) as u64;
+        mmio_write::<u16>(common + VIRTIO_COMMON_QUEUE_ENABLE, 1);
+        if mmio_read::<u16>(common + VIRTIO_COMMON_QUEUE_ENABLE) != 1 {
+            serial_write("FerrumOS: virtio-blk queue enable failed\n");
+            return None;
+        }
+
+        // Device is live.
+        mmio_write::<u8>(
+            common + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK,
+        );
+
+        // Capacity in 512-byte sectors is the first device-config field.
+        let capacity_sectors = mmio_read::<u64>(device_cfg);
+        serial_write("FerrumOS: virtio-blk capacity ");
+        serial_write_u64(capacity_sectors);
+        serial_write(" sectors\n");
+        if capacity_sectors < 1024 {
+            serial_write("FerrumOS: virtio-blk capacity too small\n");
+            return None;
+        }
+
+        Some(VirtioBlk {
+            common,
+            notify: notify_base + notify_off * notify_multiplier as u64,
+            capacity_sectors,
+            avail_idx: 0,
+            used_idx: 0,
+        })
+    }
+}
+
+impl VirtioBlk {
+    /// Submit one 512-byte sector request against BLK_DATA and poll
+    /// for completion. `write` true writes BLK_DATA to the sector,
+    /// false reads the sector into BLK_DATA. True only when the
+    /// device reports status 0 (success) in the status byte.
+    fn submit(&mut self, write: bool, sector: u64) -> bool {
+        if sector >= self.capacity_sectors {
+            return false;
+        }
+        // SAFETY: the descriptor chain points only at FerrumOS
+        // statics (request header, data buffer, status byte), the
+        // queue was enabled in virtio_blk_init, and requests are
+        // submitted one at a time from this single thread, so the
+        // device never sees a half-built chain: the avail index is
+        // published last, after a fence, then the notify register is
+        // written. BLK_DATA is only touched by the caller between
+        // submit calls, never while a request is in flight.
+        unsafe {
+            core::ptr::addr_of_mut!(BLK_REQ.req_type)
+                .write_volatile(if write { 1 } else { 0 });
+            core::ptr::addr_of_mut!(BLK_REQ.reserved).write_volatile(0);
+            core::ptr::addr_of_mut!(BLK_REQ.sector).write_volatile(sector);
+            // Sentinel: only the device may change this to 0.
+            core::ptr::addr_of_mut!(BLK_STATUS).write_volatile(0xFF);
+
+            let desc = core::ptr::addr_of_mut!(BLK_DESC.0) as *mut VirtqDesc;
+            desc.write_volatile(VirtqDesc {
+                addr: core::ptr::addr_of_mut!(BLK_REQ) as u64,
+                len: 16,
+                flags: VIRTQ_DESC_F_NEXT,
+                next: 1,
+            });
+            desc.add(1).write_volatile(VirtqDesc {
+                addr: core::ptr::addr_of_mut!(BLK_DATA.0) as u64,
+                len: BLK_SECTOR_SIZE as u32,
+                // Device-writable only when reading from disk.
+                flags: VIRTQ_DESC_F_NEXT | if write { 0 } else { VIRTQ_DESC_F_WRITE },
+                next: 2,
+            });
+            desc.add(2).write_volatile(VirtqDesc {
+                addr: core::ptr::addr_of_mut!(BLK_STATUS) as u64,
+                len: 1,
+                flags: VIRTQ_DESC_F_WRITE,
+                next: 0,
+            });
+
+            let slot = (self.avail_idx as usize) % VQ_SIZE;
+            core::ptr::addr_of_mut!(BLK_AVAIL.ring)
+                .cast::<u16>()
+                .add(slot)
+                .write_volatile(0);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            core::ptr::addr_of_mut!(BLK_AVAIL.idx).write_volatile(self.avail_idx);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            mmio_write::<u16>(self.notify, 0);
+
+            // Poll the used ring for our completion.
+            let mut spins = 0u64;
+            loop {
+                let used_idx = core::ptr::addr_of!(BLK_USED.idx).read_volatile();
+                if used_idx != self.used_idx {
+                    let elem = core::ptr::addr_of!(BLK_USED.ring)
+                        .cast::<VirtqUsedElem>()
+                        .add((self.used_idx as usize) % VQ_SIZE)
+                        .read_volatile();
+                    self.used_idx = used_idx;
+                    if elem.id != 0 {
+                        serial_write("FerrumOS: virtio-blk used id mismatch\n");
+                        return false;
+                    }
+                    break;
+                }
+                spins += 1;
+                if spins > 50_000_000 {
+                    serial_write("FerrumOS: virtio-blk request timeout\n");
+                    return false;
+                }
+                core::hint::spin_loop();
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let status = core::ptr::addr_of!(BLK_STATUS).read_volatile();
+            if status != 0 {
+                serial_write("FerrumOS: virtio-blk status error ");
+                serial_write_u64(status as u64);
+                serial_write("\n");
+                return false;
+            }
+            let _ = self.common;
+            true
+        }
+    }
+}
+
+/// Fill BLK_DATA with a deterministic per-sector pattern.
+fn blk_fill_pattern(seed: u8) {
+    // SAFETY: BLK_DATA is a FerrumOS static; no request is in flight
+    // when this is called.
+    unsafe {
+        let data = core::ptr::addr_of_mut!(BLK_DATA.0) as *mut u8;
+        for i in 0..BLK_SECTOR_SIZE {
+            data.add(i)
+                .write_volatile(((i as u8).wrapping_mul(7)).wrapping_add(seed));
+        }
+    }
+}
+
+/// True when BLK_DATA holds exactly the pattern for `seed`.
+fn blk_pattern_matches(seed: u8) -> bool {
+    // SAFETY: BLK_DATA is a FerrumOS static; no request is in flight
+    // when this is called.
+    unsafe {
+        let data = core::ptr::addr_of!(BLK_DATA.0) as *const u8;
+        for i in 0..BLK_SECTOR_SIZE {
+            if data.add(i).read_volatile() != ((i as u8).wrapping_mul(7)).wrapping_add(seed) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Unit-015 check: write two different patterns to two sectors,
+/// read both back, and confirm each sector kept its own data.
+fn virtio_blk_check() -> bool {
+    let mut disk = match virtio_blk_init() {
+        Some(disk) => disk,
+        None => return false,
+    };
+
+    // Write pattern A to sector 100.
+    blk_fill_pattern(0x3C);
+    if !disk.submit(true, 100) {
+        serial_write("FerrumOS: virtio-blk write sector 100 failed\n");
+        return false;
+    }
+    serial_write("FerrumOS: virtio-blk write sector 100 OK\n");
+
+    // Write pattern B to sector 101.
+    blk_fill_pattern(0xA5);
+    if !disk.submit(true, 101) {
+        serial_write("FerrumOS: virtio-blk write sector 101 failed\n");
+        return false;
+    }
+
+    // Read sector 100 back into a cleared buffer: must be pattern A.
+    blk_fill_pattern(0x00);
+    if !disk.submit(false, 100) || !blk_pattern_matches(0x3C) {
+        serial_write("FerrumOS: virtio-blk read sector 100 mismatch\n");
+        return false;
+    }
+    serial_write("FerrumOS: virtio-blk read sector 100 OK\n");
+
+    // Read sector 101: must be pattern B, proving sector addressing
+    // (the two sectors did not overwrite each other).
+    blk_fill_pattern(0x00);
+    if !disk.submit(false, 101) || !blk_pattern_matches(0xA5) {
+        serial_write("FerrumOS: virtio-blk read sector 101 mismatch\n");
+        return false;
+    }
+    serial_write("FerrumOS: virtio-blk sector addressing OK\n");
+    serial_write("FerrumOS: unit-015 verified\n");
+    true
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -1947,6 +2616,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !preemptive_scheduler_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !virtio_blk_check() {
         debug_exit(0x11);
         halt_loop()
     }
