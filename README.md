@@ -9,10 +9,12 @@ starts. Nothing unverified is pushed.
 
 ## Current milestone
 
-**Milestone 1: Setup + boot kernel**
+**Milestone 2: Keyboard + timer** (milestone 1 boot also verified)
 
-The kernel boots on UEFI firmware, prints the FerrumOS banner to the
-firmware console and the serial port, and signals the QEMU test harness.
+The kernel boots on UEFI firmware, prints the FerrumOS banner, then
+waits on keyboard and 100 ms timer events together in Rust. The QEMU
+harness sends real keys and checks the serial log for the keys and
+timer ticks before the kernel signals success.
 
 ## Build
 

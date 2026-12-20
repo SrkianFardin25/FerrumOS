@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Boot FerrumOS in QEMU, send keyboard input, and verify the serial log.
+
+The kernel signals QEMU's isa-debug-exit device with code 0x10 on
+success, so QEMU exits with status (0x10 << 1) | 1 = 33. The harness
+also checks the serial log for the milestone markers.
+"""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EFI_IMAGE = os.path.join(ROOT, "target/x86_64-unknown-uefi/release/ferrumos.efi")
+OVMF_CODE = os.environ.get("OVMF_CODE", "/usr/share/OVMF/OVMF_CODE_4M.fd")
+OVMF_VARS = os.environ.get("OVMF_VARS", "/usr/share/OVMF/OVMF_VARS_4M.fd")
+ESP_DIR = os.path.join(ROOT, "target/esp")
+SERIAL_LOG = os.path.join(ROOT, "target/serial.log")
+MONITOR_SOCK = os.path.join(ROOT, "target/monitor.sock")
+
+EXPECTED = [
+    "FerrumOS: kernel booted",
+    "FerrumOS - Linux 2, written in Rust",
+    "milestone 1 verified",
+    "FerrumOS: key pressed: a",
+    "FerrumOS: key pressed: b",
+    "FerrumOS: keyboard OK",
+    "milestone 2 verified",
+]
+
+
+def main():
+    if not os.path.isfile(EFI_IMAGE):
+        print("Kernel image not found. Run scripts/build.sh first.", file=sys.stderr)
+        return 1
+    if not os.path.isfile(OVMF_CODE):
+        print(f"OVMF firmware not found at {OVMF_CODE}", file=sys.stderr)
+        return 1
+
+    os.makedirs(os.path.join(ESP_DIR, "EFI/BOOT"), exist_ok=True)
+    shutil.copy(EFI_IMAGE, os.path.join(ESP_DIR, "EFI/BOOT/BOOTX64.EFI"))
+    shutil.copy(OVMF_VARS, os.path.join(ROOT, "target/OVMF_VARS.fd"))
+    if os.path.exists(MONITOR_SOCK):
+        os.unlink(MONITOR_SOCK)
+    if os.path.exists(SERIAL_LOG):
+        os.unlink(SERIAL_LOG)
+
+    proc = subprocess.Popen([
+        "qemu-system-x86_64",
+        "-machine", "q35",
+        "-m", "256M",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+        "-drive", f"if=pflash,format=raw,file={ROOT}/target/OVMF_VARS.fd",
+        "-drive", f"format=raw,file=fat:rw:{ESP_DIR}",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-serial", f"file:{SERIAL_LOG}",
+        "-monitor", f"unix:{MONITOR_SOCK},server,nowait",
+        "-display", "none",
+    ])
+
+    deadline = time.time() + 40
+    sent_keys = False
+    try:
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            log = ""
+            if os.path.exists(SERIAL_LOG):
+                with open(SERIAL_LOG, errors="replace") as f:
+                    log = f.read()
+            if not sent_keys and "keyboard and timer waiting" in log and os.path.exists(MONITOR_SOCK):
+                try:
+                    with socket.socket(socket.AF_UNIX) as mon:
+                        mon.settimeout(2)
+                        mon.connect(MONITOR_SOCK)
+                        mon.recv(4096)
+                        for key in ("a", "b"):
+                            mon.sendall(f"sendkey {key}\n".encode())
+                            time.sleep(0.3)
+                    sent_keys = True
+                except OSError:
+                    pass
+                time.sleep(1)
+            else:
+                time.sleep(0.2)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+    print("--- Serial log ---")
+    log = ""
+    if os.path.exists(SERIAL_LOG):
+        with open(SERIAL_LOG, errors="replace") as f:
+            log = f.read()
+    print(log)
+    print("------------------")
+    print(f"QEMU exit status: {proc.returncode}")
+    print(f"Keys sent by harness: {sent_keys}")
+
+    if proc.returncode != 33:
+        print("FAIL: kernel did not signal success", file=sys.stderr)
+        return 1
+    for marker in EXPECTED:
+        if marker not in log:
+            print(f"FAIL: marker not in serial log: {marker}", file=sys.stderr)
+            return 1
+    print("PASS: FerrumOS boot, keyboard and timer verified")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
