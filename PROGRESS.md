@@ -30,7 +30,6 @@ Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 | order | folder | what it is |
 |---|---|---|
-| arch/x86/boot/ | 862285c | G1-G5, verify 3x (build, clippy, QEMU boot) |
 | 1 | arch/x86/boot/ | boot, first code that runs |
 | 2 | arch/x86/kernel/ | CPU core, interrupts, IDT, timer |
 | 3 | init/ | start_kernel, joins everything |
@@ -61,6 +60,7 @@ CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 
 | folder | commit | gates |
 |---|---|---|
+| arch/x86/boot/ | 862285c | G1-G5, verify 3x (build, clippy, QEMU boot) |
 
 ## Parked
 
@@ -1634,7 +1634,7 @@ linux-7.3.10/
 │   │   │   └── skas/
 │   │   └── scripts/
 │   ├── x86/
-│   │   ├── boot/
+│   │   ├── boot/ ✓
 │   │   │   ├── compressed/
 │   │   │   └── startup/
 │   │   ├── coco/
