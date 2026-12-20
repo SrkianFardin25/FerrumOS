@@ -33,8 +33,8 @@ Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 ## Next
 
-- mm/ — memory management. New top-level folder: waiting for
-  user approval before starting.
+- mm/ — memory management. User approved starting mm/ on
+  2026-12-20.
 
 ## Order of work
 
