@@ -24,8 +24,10 @@ Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 ## Next
 
-- init/ — start_kernel, joins everything. New top-level folder: needs
-  the user's yes before starting.
+- init/ — start_kernel, joins everything. User approved starting
+  this folder on 2026-12-20 (plan: start_kernel joining boot and
+  kernel folders, banner, delay calibration, idle loop; do_mounts
+  and initramfs parked until fs/ and mm/ exist).
 
 ## Order of work
 
