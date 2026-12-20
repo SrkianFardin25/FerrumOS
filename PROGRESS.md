@@ -4,7 +4,6 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-020 — Linux syscall ABI expansion: more Linux-numbered syscalls
 - unit-021 — coreutils in Rust: ls, cat, echo, cp, rm
 - unit-022 — ELF loader + ring 3 user programs
 
@@ -32,6 +31,7 @@ STATUS: IN PROGRESS
 | unit-017 NIC driver (virtio-net) | 57f80bc | G1-G5 |
 | unit-018 TCP stack | 1cffdec | G1-G5 |
 | unit-019 window manager + apps | fbd1e62 | G1-G5 |
+| unit-020 Linux syscall ABI expansion | cf556c8 | G1-G5 |
 
 ## Parked
 
@@ -57,3 +57,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-017 done, G1-G5 pass, commit 57f80bc
 - 2026-12-20 unit-018 done, G1-G5 pass, commit 1cffdec
 - 2026-12-20 unit-019 done, G1-G5 pass, commit fbd1e62
+- 2026-12-20 unit-020 done, G1-G5 pass, commit cf556c8
