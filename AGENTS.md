@@ -151,3 +151,28 @@ Stop only when all three are true:
 3. PROGRESS.md states `STATUS: COMPLETE`
 
 Anything else is a cycle, not a stop.
+
+## 10. Safeguards (set 2026-12-20)
+
+- Branch check first, every cycle: branch must be exact-linux-tree.
+  If it is not, stop and report. Never commit to main.
+- Lock: before writing anything, create .loop-lock (mkdir). If it
+  already exists, another cycle is writing: do not write, report and
+  end the cycle. Remove .loop-lock at the end of the cycle.
+  .loop-lock is never committed.
+- File order inside a folder: alphabetical by file name, folders
+  after files of the parent folder, exactly as listed in the
+  PROGRESS.md architecture tree. First unticked file in that order.
+- Tick format: append " ✓" at the end of the file's line in the
+  PROGRESS.md tree. Example: "├── a20.c ✓" becomes the ticked line
+  for the converted file. No other style.
+- Build, clippy and QEMU verify use the harness outside the repo:
+  ~/workspace/ferrumos-harness/verify.sh <exact-path>.rs
+  It builds and runs clippy 3 times and checks QEMU is present.
+  The repo itself stays an exact Linux tree: no Cargo.toml, no
+  scripts/ folder, no harness files inside the repo.
+- Push uses ~/workspace/ferrumos-harness/push.py (secure-token
+  GitHub helper). After push, re-check the GitHub head, sync the
+  sandbox clone, and confirm the working tree is clean.
+- If verify fails, or anything looks suspicious, investigate until
+  clear. No commit, no push, no done claim while unclear.
