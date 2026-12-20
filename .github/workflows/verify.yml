@@ -27,11 +27,29 @@ jobs:
           qemu-system-x86_64 --version
           ls /usr/share/OVMF/
 
+      - name: Lint and format
+        # A red lint is a red build: warnings are errors, and unformatted code is a failure.
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --release --target x86_64-unknown-uefi -p ferrumos-boot -- -D warnings
+          cargo clippy --release --target x86_64-unknown-none -p ferrumos-kernel -- -D warnings
+
+      - name: How many boots this run must prove
+        id: boots
+        # main commits to 20 consecutive identical boots. A pull request gets 2, so the
+        # review loop stays quick; the full count is what a merge has to pass.
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "count=2" >> "$GITHUB_OUTPUT"
+          else
+            echo "count=20" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Verify
         env:
           # The runner has no usable /dev/kvm guarantee, so the machine is emulated in
           # software. Slower, identical output.
-          BOOTS: "2"
+          BOOTS: ${{ steps.boots.outputs.count }}
           QEMU_SYSTEM_X86_64: qemu-system-x86_64
           OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
           OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd

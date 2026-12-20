@@ -47,14 +47,24 @@ boot_stack_top:
 "#
 );
 
+/// The kernel's entry point.
+///
+/// # Safety
+/// Called once by the loader with a pointer to a handoff structure it built; nothing else
+/// may call it.
 #[no_mangle]
-pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
+pub unsafe extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     serial::init();
-    println!("FerrumOS kernel: entered, handoff structure at {:#x}", boot_info as u64);
+    // The handoff structure's address moves between boots, so it is not printed: the boot
+    // log has to be identical every time.
+    println!("FerrumOS kernel: entered, handoff structure received");
 
-    let info = unsafe { &*boot_info };
+    let info = &*boot_info;
     if info.magic != BOOT_INFO_MAGIC {
-        println!("FerrumOS kernel: the handoff structure is not ours (magic {:#x})", info.magic);
+        println!(
+            "FerrumOS kernel: the handoff structure is not ours (magic {:#x})",
+            info.magic
+        );
         cpu::die(0x12);
     }
     println!("FerrumOS kernel: handoff version {}", info.version);
@@ -75,7 +85,10 @@ pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
         mm::frames::init(info);
     }
     let usable = mm::frames::usable_bytes();
-    println!("FerrumOS kernel: {} MiB of usable RAM found", usable / (1024 * 1024));
+    println!(
+        "FerrumOS kernel: {} MiB of usable RAM found",
+        usable / (1024 * 1024)
+    );
 
     // 4: our own page tables.
     match unsafe { mm::paging::init() } {
@@ -88,10 +101,16 @@ pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
 
     // 5: the heap.
     unsafe {
-        mm::HEAP.init(mm::paging::HEAP_BASE as usize, mm::paging::HEAP_SIZE as usize);
+        mm::HEAP.init(
+            mm::paging::HEAP_BASE as usize,
+            mm::paging::HEAP_SIZE as usize,
+        );
     }
     let (heap_total, _) = mm::HEAP.stats();
-    println!("FerrumOS kernel: heap of {} MiB ready", heap_total / (1024 * 1024));
+    println!(
+        "FerrumOS kernel: heap of {} MiB ready",
+        heap_total / (1024 * 1024)
+    );
 
     check_heap();
 

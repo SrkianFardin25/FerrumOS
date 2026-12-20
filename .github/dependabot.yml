@@ -1,0 +1,21 @@
+# Keep the few moving parts current without anyone having to remember.
+#
+# There are no third-party crates today; this exists so that the day one is added, it does
+# not quietly rot. Grouped into one pull request a week so the noise stays small.
+
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps"
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "ci"

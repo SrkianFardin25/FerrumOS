@@ -140,8 +140,10 @@ pub unsafe fn init() {
     (*table)[2] = data_descriptor(0x92); // present, ring 0, data, writable
     (*table)[3] = data_descriptor(0xF2); // present, ring 3, data, writable
     (*table)[4] = code_descriptor(0xFA); // present, ring 3, code, readable
-    let [tss_low, tss_high] =
-        tss_descriptor(tss as u64, core::mem::size_of::<TaskStateSegment>() as u32 - 1);
+    let [tss_low, tss_high] = tss_descriptor(
+        tss as u64,
+        core::mem::size_of::<TaskStateSegment>() as u32 - 1,
+    );
     (*table)[5] = tss_low;
     (*table)[6] = tss_high;
     (*table)[7] = 0;
@@ -173,7 +175,6 @@ pub unsafe fn init() {
     // Point the CPU at the task state segment.
     asm!("ltr {tss:x}", tss = in(reg) TSS_SELECTOR as u64, options(nostack, preserves_flags));
 }
-
 
 /// Set the stack the CPU switches to when a user program enters the kernel.
 #[allow(dead_code)]

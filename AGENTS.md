@@ -87,17 +87,38 @@ use a collaborator's account, and do not add a co-author or a tool name.
 
 ## 10. Two places the work is checked
 
-The sandbox is where the work happens: fast cycles, QEMU and OVMF installed by hand, the
-loop of build, boot, look at the serial log.
+The sandbox is where the work happens: fast cycles, QEMU and OVMF installed by hand, the loop
+of build, boot, look at the serial log.
 
-CI is the outside proof: `.github/workflows/verify.yml` runs `./verify.sh` on a clean GitHub
-runner for every push to `main` and every pull request, from a fresh clone, with nothing
-installed that the repository does not ask for. Its log is the evidence anyone can check
-without trusting this machine. It uses no secrets and no paid service.
+CI is the outside proof: `.github/workflows/verify.yml` runs `./verify.sh` from a fresh clone
+on a clean GitHub runner for every push to `main` and every pull request, with nothing
+installed that the repository does not ask for and no secrets. **When the two disagree, CI is
+right and the sandbox is wrong.**
 
-When the two disagree, CI is right and the sandbox is wrong.
+## 11. What "done" means
 
-## 11. Small commits
+1. **"Done" requires a green CI run on that same commit, with the run id cited.** Passing in
+   the sandbox is not enough. A claim without a run id is a claim nobody can check.
+2. **A red `main` means nothing counts as done until it is green again.** Fix it before
+   starting anything new.
+3. **Boots: 20 consecutive identical boots on `main`, 2 on pull requests.** CI runs exactly
+   that many: the workflow sets the count from the event. `verify.sh` defaults to 20. Any
+   number written in `PROGRESS.md` has to be the number CI actually runs on `main`, not a
+   larger one, not an aspirational one.
+4. **No release and no tag before M1 passes and a `LICENSE` file exists.** Until then this
+   repository is a working tree, not a published thing.
+5. **A red lint is a red build.** `cargo fmt --check` and `cargo clippy -- -D warnings` are
+   part of the gate for both the loader and the kernel, run by CI and by `./x clippy`. Fix
+   what they report; do not silence it with an `allow` unless the alternative is worse, and
+   then say why in the code.
+
+## 12. The task runner
+
+`./x build`, `./x test`, `./x run`, `./x fmt`, `./x clippy`. Thin wrappers over the same
+scripts CI runs, so a person types one word instead of remembering paths. `./x test` is
+`verify.sh`; there is no other test path.
+
+## 13. Small commits
 
 One unit of work per commit, imperative subject line, body explaining what was built and what the
 test proved. Commits carry the owner's identity as author and committer (see "Who commits"); no tool or

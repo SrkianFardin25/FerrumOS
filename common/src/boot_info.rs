@@ -39,12 +39,12 @@ pub const MEMORY_MMIO: u32 = 5;
 /// Translate one UEFI memory type (UEFI 2.10 §7.2) into the kernel's coarser view.
 pub fn kind_from_efi(efi_type: u32) -> u32 {
     match efi_type {
-        7 | 14 => MEMORY_FREE,               // conventional, persistent
-        9 => MEMORY_ACPI_RECLAIM,            // ACPI reclaimable
-        10 => MEMORY_ACPI_NVS,               // ACPI NVS
-        11 | 12 => MEMORY_MMIO,              // memory-mapped I/O, I/O port space
-        1 | 2 | 3 | 4 | 5 | 6 => MEMORY_FIRMWARE, // loader and boot services code/data
-        _ => MEMORY_RESERVED,                // reserved, unusable, pal, unaccepted, unknown
+        7 | 14 => MEMORY_FREE,    // conventional, persistent
+        9 => MEMORY_ACPI_RECLAIM, // ACPI reclaimable
+        10 => MEMORY_ACPI_NVS,    // ACPI NVS
+        11 | 12 => MEMORY_MMIO,   // memory-mapped I/O, I/O port space
+        1..=6 => MEMORY_FIRMWARE, // loader and boot services code/data
+        _ => MEMORY_RESERVED,     // reserved, unusable, pal, unaccepted, unknown
     }
 }
 

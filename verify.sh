@@ -12,7 +12,9 @@ cd "$(dirname "$0")"
 
 BUILD_DIR=build
 export BUILD_DIR
-BOOTS=${BOOTS:-1}
+# How many consecutive boots must produce identical output. The default is the number the
+# project commits to; CI runs 20 on main and 2 on pull requests.
+BOOTS=${BOOTS:-20}
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/esp/EFI/BOOT"

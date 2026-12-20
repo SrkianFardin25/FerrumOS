@@ -423,7 +423,11 @@ pub unsafe fn init() {
         isr27, isr28, isr29, isr30, isr31,
     ];
     for (vector, handler) in handlers.iter().enumerate() {
-        let ist = if vector == 8 { gdt::DOUBLE_FAULT_IST } else { 0 };
+        let ist = if vector == 8 {
+            gdt::DOUBLE_FAULT_IST
+        } else {
+            0
+        };
         (*table)[vector] = IdtEntry::handler((*handler) as usize as u64, ist);
     }
 

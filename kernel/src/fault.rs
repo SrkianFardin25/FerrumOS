@@ -18,7 +18,11 @@ pub fn write_hex(value: u64) {
         let digit = ((value >> (index * 4)) & 0xf) as u8;
         if digit != 0 || started || index == 0 {
             started = true;
-            serial::write_byte(if digit < 10 { b'0' + digit } else { b'a' + digit - 10 });
+            serial::write_byte(if digit < 10 {
+                b'0' + digit
+            } else {
+                b'a' + digit - 10
+            });
         }
     }
 }

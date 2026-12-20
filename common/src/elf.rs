@@ -94,7 +94,13 @@ impl<'a> Elf64<'a> {
         if table_end > bytes.len() as u64 {
             return Err(ElfError::BadProgramHeaders);
         }
-        Ok(Elf64 { bytes, entry, phoff, phnum, phentsize })
+        Ok(Elf64 {
+            bytes,
+            entry,
+            phoff,
+            phnum,
+            phentsize,
+        })
     }
 
     /// The address execution starts at.
@@ -104,39 +110,42 @@ impl<'a> Elf64<'a> {
 
     /// Walk the loadable segments, checking each against the file.
     pub fn segments(&self) -> impl Iterator<Item = Result<Segment<'a>, ElfError>> + '_ {
-        (0..self.phnum).map(move |index| {
-            let base = (self.phoff + index as u64 * self.phentsize as u64) as usize;
-            let header = &self.bytes[base..base + self.phentsize as usize];
-            let kind = read_u32(header, 0);
-            if kind != PT_LOAD {
-                return Ok(None);
-            }
-            let flags = read_u32(header, 4);
-            let offset = read_u64(header, 8);
-            let vaddr = read_u64(header, 16);
-            let filesz = read_u64(header, 32);
-            let memsz = read_u64(header, 40);
-            if memsz < filesz {
-                return Err(ElfError::SegmentOutOfRange);
-            }
-            let end = offset.checked_add(filesz).ok_or(ElfError::SegmentOutOfRange)?;
-            if end > self.bytes.len() as u64 {
-                return Err(ElfError::SegmentOutOfRange);
-            }
-            let data = &self.bytes[offset as usize..end as usize];
-            Ok(Some(Segment {
-                vaddr,
-                data,
-                memsz,
-                executable: flags & PF_X != 0,
-                writable: flags & PF_W != 0,
-            }))
-        })
-        .filter_map(|item| match item {
-            Ok(Some(segment)) => Some(Ok(segment)),
-            Ok(None) => None,
-            Err(error) => Some(Err(error)),
-        })
+        (0..self.phnum)
+            .map(move |index| {
+                let base = (self.phoff + index as u64 * self.phentsize as u64) as usize;
+                let header = &self.bytes[base..base + self.phentsize as usize];
+                let kind = read_u32(header, 0);
+                if kind != PT_LOAD {
+                    return Ok(None);
+                }
+                let flags = read_u32(header, 4);
+                let offset = read_u64(header, 8);
+                let vaddr = read_u64(header, 16);
+                let filesz = read_u64(header, 32);
+                let memsz = read_u64(header, 40);
+                if memsz < filesz {
+                    return Err(ElfError::SegmentOutOfRange);
+                }
+                let end = offset
+                    .checked_add(filesz)
+                    .ok_or(ElfError::SegmentOutOfRange)?;
+                if end > self.bytes.len() as u64 {
+                    return Err(ElfError::SegmentOutOfRange);
+                }
+                let data = &self.bytes[offset as usize..end as usize];
+                Ok(Some(Segment {
+                    vaddr,
+                    data,
+                    memsz,
+                    executable: flags & PF_X != 0,
+                    writable: flags & PF_W != 0,
+                }))
+            })
+            .filter_map(|item| match item {
+                Ok(Some(segment)) => Some(Ok(segment)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            })
     }
 
     /// Total memory the file asks for, from the lowest segment address to the highest end.

@@ -75,7 +75,11 @@ pub unsafe fn init(boot_info: &BootInfo) {
         (*state).count += 1;
     }
     (*state).cursor = 0;
-    (*state).next = if (*state).count > 0 { (*state).ranges[0].0 } else { 0 };
+    (*state).next = if (*state).count > 0 {
+        (*state).ranges[0].0
+    } else {
+        0
+    };
     (*state).returned = 0;
     (*state).allocated = 0;
 }

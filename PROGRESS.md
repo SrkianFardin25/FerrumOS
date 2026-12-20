@@ -3,7 +3,7 @@
 Status of the real work, kept honest: a line is only here once a script in this repository
 proves it. Anything not yet proven says so.
 
-Last updated: 2026-12-20 (cycle 3).
+Last updated: 2026-12-20 (cycle 4).
 
 Commits are authored and committed by the repository owner, `Shaikh Fardin
 <152140625+SrkianFardin25@users.noreply.github.com>`.
@@ -28,8 +28,9 @@ Linux, with 20 consecutive boots producing identical output.
   does not depend on the firmware's console.
 - Deterministic harness: the machine runs with no display and no monitor, and a finished
   run exits through the emulator's debug-exit port instead of being killed by a timeout.
-  Five consecutive boots produce identical output (the harness compares only what our own
-  code prints, and the guest's exit status is checked, not assumed).
+  20 consecutive boots produce identical output (the harness compares only what our own
+  code prints, and the guest's exit status is checked, not assumed). That is the number CI
+  runs on `main`; a pull request gets 2 so the review loop stays quick.
 - Kernel handoff: the loader finds the kernel on the boot disk through the firmware's file
   system, reads it, places its segments at the link address, builds the handoff structure
   from the firmware's memory map, leaves boot services and jumps into the kernel with the

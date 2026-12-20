@@ -14,7 +14,7 @@ pub fn init() {
     unsafe {
         outb(COM1 + 1, 0x00); // no UART interrupts
         outb(COM1 + 3, 0x80); // DLAB on, so the next two writes set the divisor
-        outb(COM1 + 0, 0x01); // divisor low byte: 1 -> 115200 baud
+        outb(COM1, 0x01); // divisor low byte: 1 -> 115200 baud
         outb(COM1 + 1, 0x00); // divisor high byte
         outb(COM1 + 3, 0x03); // 8 bits, no parity, one stop bit; DLAB off
         outb(COM1 + 2, 0xc7); // FIFO enabled and cleared, 14-byte threshold

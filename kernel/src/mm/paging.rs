@@ -49,12 +49,20 @@ impl<T> StaticCell<T> {
 
 static PML4: StaticCell<PageTable> = StaticCell::new(PageTable::new());
 static IDENTITY_PDPT: StaticCell<PageTable> = StaticCell::new(PageTable::new());
-static IDENTITY_DIRECTORIES: StaticCell<[PageTable; 4]> =
-    StaticCell::new([PageTable::new(), PageTable::new(), PageTable::new(), PageTable::new()]);
+static IDENTITY_DIRECTORIES: StaticCell<[PageTable; 4]> = StaticCell::new([
+    PageTable::new(),
+    PageTable::new(),
+    PageTable::new(),
+    PageTable::new(),
+]);
 static HEAP_PDPT: StaticCell<PageTable> = StaticCell::new(PageTable::new());
 static HEAP_DIRECTORY: StaticCell<PageTable> = StaticCell::new(PageTable::new());
-static HEAP_TABLES: StaticCell<[PageTable; 4]> =
-    StaticCell::new([PageTable::new(), PageTable::new(), PageTable::new(), PageTable::new()]);
+static HEAP_TABLES: StaticCell<[PageTable; 4]> = StaticCell::new([
+    PageTable::new(),
+    PageTable::new(),
+    PageTable::new(),
+    PageTable::new(),
+]);
 
 /// Build the tables and load them.
 ///
@@ -87,7 +95,8 @@ pub unsafe fn init() -> Result<(), &'static str> {
             if mapped == HEAP_PAGES {
                 break;
             }
-            let frame = frames::allocate().ok_or("out of physical memory while building the heap")?;
+            let frame =
+                frames::allocate().ok_or("out of physical memory while building the heap")?;
             *slot = frame | PRESENT | WRITABLE | NO_EXECUTE;
             mapped += 1;
         }

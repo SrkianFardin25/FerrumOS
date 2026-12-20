@@ -40,13 +40,21 @@ const DEBUG_EXIT_PORT: u16 = 0xf4;
 
 type Result<T> = core::result::Result<T, &'static str>;
 
+/// The firmware's entry point.
+///
+/// # Safety
+/// Called by the firmware with a valid system table and image handle, before boot services
+/// are gone. Nothing else may call it.
 #[no_mangle]
-pub extern "efiapi" fn efi_main(image: EfiHandle, system_table: *mut SystemTable) -> EfiStatus {
+pub unsafe extern "efiapi" fn efi_main(
+    image: EfiHandle,
+    system_table: *mut SystemTable,
+) -> EfiStatus {
     serial::init();
     println!("FerrumOS loader: UEFI entry reached");
 
-    let boot_services = unsafe { (*system_table).boot_services };
-    match unsafe { hand_off(image, boot_services) } {
+    let boot_services = (*system_table).boot_services;
+    match hand_off(image, boot_services) {
         Ok(()) => unreachable!("the kernel never returns"),
         Err(reason) => {
             println!("FerrumOS loader: failed: {}", reason);
@@ -61,11 +69,19 @@ unsafe fn hand_off(image: EfiHandle, bs: *mut efi::BootServices) -> Result<()> {
 
     // The firmware tells us which device we were loaded from; the kernel is on that device.
     let mut loaded_image: *mut c_void = ptr::null_mut();
-    check((bs.handle_protocol)(image, &LOADED_IMAGE_GUID, &mut loaded_image))?;
+    check((bs.handle_protocol)(
+        image,
+        &LOADED_IMAGE_GUID,
+        &mut loaded_image,
+    ))?;
     let loaded = &*(loaded_image as *const LoadedImage);
 
     let mut fs_ptr: *mut c_void = ptr::null_mut();
-    check((bs.handle_protocol)(loaded.device_handle, &SIMPLE_FILE_SYSTEM_GUID, &mut fs_ptr))?;
+    check((bs.handle_protocol)(
+        loaded.device_handle,
+        &SIMPLE_FILE_SYSTEM_GUID,
+        &mut fs_ptr,
+    ))?;
     let fs = &mut *(fs_ptr as *mut SimpleFileSystem);
     let mut root: *mut File = ptr::null_mut();
     check((fs.open_volume)(fs, &mut root))?;
@@ -76,27 +92,47 @@ unsafe fn hand_off(image: EfiHandle, bs: *mut efi::BootServices) -> Result<()> {
         *slot = byte as u16;
     }
     let mut file: *mut File = ptr::null_mut();
-    check(((*root).open)(root, &mut file, path.as_ptr(), EFI_FILE_MODE_READ, 0))?;
+    check(((*root).open)(
+        root,
+        &mut file,
+        path.as_ptr(),
+        EFI_FILE_MODE_READ,
+        0,
+    ))?;
     let image_size = file_size(bs, file)?;
     if image_size == 0 {
         return Err("the kernel image is empty");
     }
     let mut image_buffer: *mut c_void = ptr::null_mut();
-    check((bs.allocate_pool)(EFI_LOADER_DATA, image_size as usize, &mut image_buffer))?;
+    check((bs.allocate_pool)(
+        EFI_LOADER_DATA,
+        image_size as usize,
+        &mut image_buffer,
+    ))?;
     read_exact(file, image_buffer as *mut u8, image_size)?;
     ((*file).close)(file);
-    println!("FerrumOS loader: kernel image {} bytes read from the boot disk", image_size);
+    println!(
+        "FerrumOS loader: kernel image {} bytes read from the boot disk",
+        image_size
+    );
 
     // Place it exactly where it was linked, then jump there later.
     let bytes = core::slice::from_raw_parts(image_buffer as *const u8, image_size as usize);
     let elf = Elf64::parse(bytes).map_err(|_| "the kernel image is not an ELF64 executable")?;
-    let (low, high) = elf.span().map_err(|_| "the kernel image has no loadable segments")?;
+    let (low, high) = elf
+        .span()
+        .map_err(|_| "the kernel image has no loadable segments")?;
     if low % 4096 != 0 {
         return Err("the kernel's lowest segment is not page aligned");
     }
-    let pages = ((high - low) as usize + 4095) / 4096;
+    let pages = ((high - low) as usize).div_ceil(4096);
     let mut kernel_base = low;
-    check((bs.allocate_pages)(ALLOCATE_ADDRESS, EFI_LOADER_DATA, pages, &mut kernel_base))?;
+    check((bs.allocate_pages)(
+        ALLOCATE_ADDRESS,
+        EFI_LOADER_DATA,
+        pages,
+        &mut kernel_base,
+    ))?;
     if kernel_base != low {
         return Err("the firmware could not place the kernel at its link address");
     }
@@ -130,7 +166,11 @@ unsafe fn hand_off(image: EfiHandle, bs: *mut efi::BootServices) -> Result<()> {
     }
     map_size += 8 * descriptor_size;
     let mut map_buffer: *mut c_void = ptr::null_mut();
-    check((bs.allocate_pool)(EFI_LOADER_DATA, map_size, &mut map_buffer))?;
+    check((bs.allocate_pool)(
+        EFI_LOADER_DATA,
+        map_size,
+        &mut map_buffer,
+    ))?;
 
     let mut regions: *mut c_void = ptr::null_mut();
     check((bs.allocate_pool)(
@@ -139,7 +179,11 @@ unsafe fn hand_off(image: EfiHandle, bs: *mut efi::BootServices) -> Result<()> {
         &mut regions,
     ))?;
     let mut boot_info: *mut c_void = ptr::null_mut();
-    check((bs.allocate_pool)(EFI_LOADER_DATA, core::mem::size_of::<BootInfo>(), &mut boot_info))?;
+    check((bs.allocate_pool)(
+        EFI_LOADER_DATA,
+        core::mem::size_of::<BootInfo>(),
+        &mut boot_info,
+    ))?;
 
     // Leaving boot services can fail if the firmware changed the memory map since the key
     // was issued. Fetching a fresh map and trying again is the documented way to handle it.
@@ -163,12 +207,11 @@ unsafe fn hand_off(image: EfiHandle, bs: *mut efi::BootServices) -> Result<()> {
     };
 
     // No firmware from here on. Describe the map in the kernel's own vocabulary.
-    let region_slice =
-        core::slice::from_raw_parts_mut(regions as *mut MemoryRegion, MAX_REGIONS);
+    let region_slice = core::slice::from_raw_parts_mut(regions as *mut MemoryRegion, MAX_REGIONS);
     let mut count = 0usize;
     for index in 0..entries.min(MAX_REGIONS) {
-        let descriptor = &*((map_buffer as *const u8).add(index * descriptor_size)
-            as *const MemoryDescriptor);
+        let descriptor =
+            &*((map_buffer as *const u8).add(index * descriptor_size) as *const MemoryDescriptor);
         let length = descriptor.number_of_pages * 4096;
         region_slice[count] = MemoryRegion {
             base: descriptor.physical_start,
@@ -192,10 +235,10 @@ unsafe fn hand_off(image: EfiHandle, bs: *mut efi::BootServices) -> Result<()> {
     info.kernel_size = (pages * 4096) as u64;
     info.self_address = boot_info as u64;
 
-    println!(
-        "FerrumOS loader: {} memory regions described, leaving the firmware",
-        count
-    );
+    // The firmware's map is not identical from boot to boot (region counts and boundaries
+    // move), so the count is not printed: the boot log has to be the same every time.
+    let _ = count;
+    println!("FerrumOS loader: memory map described, leaving the firmware");
     jump_to_kernel(entry, boot_info as u64)
 }
 

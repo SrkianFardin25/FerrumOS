@@ -42,7 +42,11 @@ pub struct Heap {
 
 impl Heap {
     pub const fn empty() -> Self {
-        Heap { head: ptr::null_mut(), total: 0, in_use: 0 }
+        Heap {
+            head: ptr::null_mut(),
+            total: 0,
+            in_use: 0,
+        }
     }
 
     /// Cover one contiguous region with a single free block.
@@ -192,7 +196,10 @@ unsafe impl Sync for LockedHeap {}
 
 impl LockedHeap {
     pub const fn new() -> Self {
-        LockedHeap { locked: AtomicBool::new(false), heap: UnsafeCell::new(Heap::empty()) }
+        LockedHeap {
+            locked: AtomicBool::new(false),
+            heap: UnsafeCell::new(Heap::empty()),
+        }
     }
 
     fn lock(&self) -> *mut Heap {

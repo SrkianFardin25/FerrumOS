@@ -139,8 +139,7 @@ pub struct BootServices {
     pub install_protocol_interface: usize,
     pub reinstall_protocol_interface: usize,
     pub uninstall_protocol_interface: usize,
-    pub handle_protocol:
-        extern "efiapi" fn(EfiHandle, *const Guid, *mut *mut c_void) -> EfiStatus,
+    pub handle_protocol: extern "efiapi" fn(EfiHandle, *const Guid, *mut *mut c_void) -> EfiStatus,
     pub reserved: usize,
     pub register_protocol_notify: usize,
     pub locate_handle: usize,
@@ -194,8 +193,7 @@ pub struct File {
     pub write: usize,
     pub get_position: usize,
     pub set_position: usize,
-    pub get_info:
-        extern "efiapi" fn(*mut File, *const Guid, *mut usize, *mut u8) -> EfiStatus,
+    pub get_info: extern "efiapi" fn(*mut File, *const Guid, *mut usize, *mut u8) -> EfiStatus,
 }
 
 /// EFI_TIME, UEFI 2.10 §8.3.
