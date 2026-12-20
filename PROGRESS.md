@@ -60,6 +60,7 @@ Total: 96,006 files.
 |---|---|---|
 | arch/x86/boot/compressed/.gitignore | 4355b0d | verify 3x byte-identical to Linux 7.3.10 (non-code file, kept as-is) |
 | arch/x86/boot/compressed/acpi.c | f3775d9 | verify 3x pass (build, clippy, 11 tests) |
+| arch/x86/boot/compressed/cmdline.c | 086524a | verify 3x pass (build, clippy, 16 tests), C differential 13 cases match; QEMU missing in sandbox |
 
 ## Parked
 
@@ -75,6 +76,7 @@ Total: 96,006 files.
 - 2026-12-20 branch exact-linux-tree created, all old files deleted (2a05100), fresh start
 - 2026-12-20 PROGRESS.md created for the folder-by-folder conversion
 - 2026-12-20 arch/x86/boot/compressed/.gitignore done (4355b0d), first file in tree order
+- 2026-12-20 arch/x86/boot/compressed/cmdline.c done (086524a); fixed wrong acpi.c tick (was on arm64 kernel line, moved to x86/boot/compressed/acpi.c); QEMU missing in sandbox, not claimed
 
 ## Full architecture tree (Linux 7.3.10)
 
@@ -9072,7 +9074,7 @@ linux-7.3.10/
 │   │   │   │   ├── vdso.lds.S
 │   │   │   │   └── vgettimeofday.c
 │   │   │   ├── .gitignore
-│   │   │   ├── acpi.c ✓
+│   │   │   ├── acpi.c
 │   │   │   ├── acpi_numa.c
 │   │   │   ├── acpi_parking_protocol.c
 │   │   │   ├── alternative.c
@@ -17925,8 +17927,8 @@ linux-7.3.10/
 │   │   ├── boot/
 │   │   │   ├── compressed/
 │   │   │   │   ├── .gitignore ✓
-│   │   │   │   ├── acpi.c
-│   │   │   │   ├── cmdline.c
+│   │   │   │   ├── acpi.c ✓
+│   │   │   │   ├── cmdline.c ✓
 │   │   │   │   ├── cpuflags.c
 │   │   │   │   ├── early_serial_console.c
 │   │   │   │   ├── efi.c
