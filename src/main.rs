@@ -13,6 +13,11 @@
 
 extern crate alloc;
 
+#[path = "../drivers/tty/serial/8250/8250_port.rs"]
+mod serial_8250_port;
+
+use serial_8250_port::{serial_init, serial_write, serial_write_byte, serial_write_u64};
+
 use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -160,7 +165,7 @@ struct SimpleTextOutput {
 ///
 /// # Safety
 /// The caller must ensure `port` is a valid I/O port for the value written.
-unsafe fn outb(port: u16, value: u8) {
+pub(crate) unsafe fn outb(port: u16, value: u8) {
     asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
 }
 
@@ -168,64 +173,10 @@ unsafe fn outb(port: u16, value: u8) {
 ///
 /// # Safety
 /// The caller must ensure `port` is a valid I/O port to read from.
-unsafe fn inb(port: u16) -> u8 {
+pub(crate) unsafe fn inb(port: u16) -> u8 {
     let value: u8;
     asm!("in al, dx", out("al") value, in("dx") port, options(nomem, nostack, preserves_flags));
     value
-}
-
-/// COM1 serial port base address.
-const COM1: u16 = 0x3F8;
-
-/// Initialise the COM1 serial port for 38400 baud, 8 data bits, no parity.
-fn serial_init() {
-    unsafe {
-        outb(COM1 + 1, 0x00); // Disable interrupts.
-        outb(COM1 + 3, 0x80); // Enable DLAB to set the baud rate divisor.
-        outb(COM1, 0x03); // Divisor low byte: 38400 baud.
-        outb(COM1 + 1, 0x00); // Divisor high byte.
-        outb(COM1 + 3, 0x03); // 8 bits, no parity, one stop bit.
-        outb(COM1 + 2, 0xC7); // Enable and clear FIFOs.
-        outb(COM1 + 4, 0x0B); // IRQs enabled, RTS/DSR set.
-    }
-}
-
-/// Write one byte to the serial port, waiting for the transmitter first.
-fn serial_write_byte(byte: u8) {
-    unsafe {
-        while inb(COM1 + 5) & 0x20 == 0 {
-            core::hint::spin_loop();
-        }
-        outb(COM1, byte);
-    }
-}
-
-/// Write a string to the serial port.
-fn serial_write(text: &str) {
-    for byte in text.bytes() {
-        if byte == b'\n' {
-            serial_write_byte(b'\r');
-        }
-        serial_write_byte(byte);
-    }
-}
-
-/// Write an unsigned number to the serial port.
-fn serial_write_u64(mut value: u64) {
-    let mut digits = [0u8; 20];
-    let mut count = 0;
-    loop {
-        digits[count] = b'0' + (value % 10) as u8;
-        count += 1;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    while count > 0 {
-        count -= 1;
-        serial_write_byte(digits[count]);
-    }
 }
 
 /// Milestone 2: wait on keyboard and timer events together.
