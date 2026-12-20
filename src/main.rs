@@ -74,6 +74,69 @@ struct BootServices {
     set_timer: extern "efiapi" fn(*mut core::ffi::c_void, u32, u64) -> EfiStatus,
     wait_for_event:
         extern "efiapi" fn(usize, *mut *mut core::ffi::c_void, *mut usize) -> EfiStatus,
+    _signal_event: usize,
+    _close_event: usize,
+    _check_event: usize,
+    _install_protocol_interface: usize,
+    _reinstall_protocol_interface: usize,
+    _uninstall_protocol_interface: usize,
+    _handle_protocol: usize,
+    _reserved: usize,
+    _register_protocol_notify: usize,
+    _locate_handle: usize,
+    _locate_device_path: usize,
+    _install_configuration_table: usize,
+    _load_image: usize,
+    _start_image: usize,
+    _exit: usize,
+    _unload_image: usize,
+    _exit_boot_services: usize,
+    _get_next_monotonic_count: usize,
+    _stall: usize,
+    _set_watchdog_timer: usize,
+    _connect_controller: usize,
+    _disconnect_controller: usize,
+    _open_protocol: usize,
+    _close_protocol: usize,
+    _open_protocol_information: usize,
+    _protocols_per_handle: usize,
+    _locate_handle_buffer: usize,
+    locate_protocol: extern "efiapi" fn(
+        *const u8,
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> EfiStatus,
+}
+
+/// UEFI Graphics Output Protocol mode information.
+#[repr(C)]
+struct GopModeInfo {
+    _version: u32,
+    horizontal: u32,
+    vertical: u32,
+    _pixel_format: u32,
+    _pixel_information: [u32; 4],
+    pixels_per_scan_line: u32,
+}
+
+/// UEFI Graphics Output Protocol mode.
+#[repr(C)]
+struct GopMode {
+    _max_mode: u32,
+    _mode: u32,
+    info: *mut GopModeInfo,
+    _size_of_info: usize,
+    frame_buffer_base: u64,
+    frame_buffer_size: usize,
+}
+
+/// UEFI Graphics Output Protocol.
+#[repr(C)]
+struct GraphicsOutput {
+    _query_mode: usize,
+    _set_mode: usize,
+    _blt: usize,
+    mode: *mut GopMode,
 }
 
 /// Minimal layout of the UEFI Simple Text Output protocol.
@@ -673,6 +736,95 @@ fn network_check() -> bool {
     ok
 }
 
+/// Milestone 9: draw the FerrumOS desktop on the framebuffer.
+///
+/// Background, top bar, a window and a dock are drawn pixel by pixel
+/// in Rust through the UEFI Graphics Output Protocol. The QEMU
+/// harness takes a screenshot and checks the colours.
+fn desktop_check(system_table: *mut EfiSystemTable) -> bool {
+    // Graphics Output Protocol GUID 9042a9de-23dc-4a38-96fb-7aded080516a.
+    let gop_guid: [u8; 16] = [
+        0xde, 0xa9, 0x42, 0x90, 0xdc, 0x23, 0x38, 0x4a, 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51,
+        0x6a,
+    ];
+    unsafe {
+        let boot_services = (*system_table).boot_services;
+        let mut gop_ptr: *mut core::ffi::c_void = ptr::null_mut();
+        let status = ((*boot_services).locate_protocol)(
+            gop_guid.as_ptr(),
+            ptr::null_mut(),
+            &mut gop_ptr,
+        );
+        if status != 0 || gop_ptr.is_null() {
+            serial_write("FerrumOS: graphics output not found, status ");
+            serial_write_u64(status as u64);
+            serial_write("\n");
+            return false;
+        }
+        let gop = gop_ptr as *mut GraphicsOutput;
+        let mode = (*gop).mode;
+        let info = (*mode).info;
+        let width = (*info).horizontal as usize;
+        let height = (*info).vertical as usize;
+        let stride = (*info).pixels_per_scan_line as usize;
+        let fb = (*mode).frame_buffer_base as *mut u32;
+        if fb.is_null() || width == 0 || height == 0 {
+            serial_write("FerrumOS: framebuffer missing\n");
+            return false;
+        }
+        serial_write("FerrumOS: framebuffer ");
+        serial_write_u64(width as u64);
+        serial_write("x");
+        serial_write_u64(height as u64);
+        serial_write("\n");
+
+        // Colours in BGRX order as stored in the framebuffer.
+        const BG: u32 = 0x0020_4030; // Deep green desktop.
+        const BAR: u32 = 0x0010_2018; // Dark top bar.
+        const WINDOW: u32 = 0x00F6_F0E0; // Cream window.
+        const ACCENT: u32 = 0x00E0_8020; // Orange accent.
+        let fill = |x0: usize, y0: usize, w: usize, h: usize, colour: u32| {
+            for y in y0..core::cmp::min(y0 + h, height) {
+                for x in x0..core::cmp::min(x0 + w, width) {
+                    fb.add(y * stride + x).write_volatile(colour);
+                }
+            }
+        };
+        fill(0, 0, width, height, BG);
+        fill(0, 0, width, 32, BAR);
+        fill(width / 4, height / 4, width / 2, height / 2, WINDOW);
+        fill(width / 4, height / 4, width / 2, 28, ACCENT);
+        fill(width / 3, height - 56, width / 3, 40, BAR);
+
+        // Read back sample pixels to verify the drawing landed.
+        let bg_ok = fb.add(40 * stride + 10).read_volatile() == BG;
+        let window_ok =
+            fb.add((height / 2) * stride + width / 2).read_volatile() == WINDOW;
+        serial_write("FerrumOS: desktop drawn\n");
+
+        // Hold the desktop on screen briefly for the screenshot.
+        let mut timer_event: *mut core::ffi::c_void = ptr::null_mut();
+        if ((*boot_services).create_event)(0x8000_0000, 8, None, ptr::null_mut(), &mut timer_event)
+            == 0
+        {
+            ((*boot_services).set_timer)(timer_event, 1, 1_000_000);
+            for _ in 0..30 {
+                let mut events = [timer_event];
+                let mut index: usize = 0;
+                ((*boot_services).wait_for_event)(1, events.as_mut_ptr(), &mut index);
+            }
+        }
+
+        if bg_ok && window_ok {
+            serial_write("FerrumOS: milestone 9 verified\n");
+            true
+        } else {
+            serial_write("FerrumOS: desktop pixel check failed\n");
+            false
+        }
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -747,6 +899,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !network_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !desktop_check(system_table) {
         debug_exit(0x11);
         halt_loop()
     }

@@ -9,7 +9,7 @@ starts. Nothing unverified is pushed.
 
 ## Current milestone
 
-**Milestone 8: Network stack core** (milestones 1-7 also verified)
+**Milestone 9: Desktop** (milestones 1-8 also verified)
 
 The kernel boots on UEFI firmware, prints the FerrumOS banner, then
 waits on keyboard and 100 ms timer events together in Rust. The QEMU

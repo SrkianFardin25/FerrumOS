@@ -49,6 +49,8 @@ EXPECTED = [
     "IP checksum OK",
     "FerrumOS: UDP 12345 -> 53 payload OK",
     "milestone 8 verified",
+    "FerrumOS: desktop drawn",
+    "milestone 9 verified",
 ]
 
 
@@ -78,12 +80,14 @@ def main():
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         "-serial", f"file:{SERIAL_LOG}",
         "-monitor", f"unix:{MONITOR_SOCK},server,nowait",
-        "-display", "none",
+        "-device", "VGA,vgamem_mb=16",
+        "-display", "vnc=:99",
     ])
 
     deadline = time.time() + 40
     sent_keys = False
     sent_shell = False
+    took_screenshot = False
     try:
         while time.time() < deadline:
             if proc.poll() is not None:
@@ -122,6 +126,19 @@ def main():
                 except OSError:
                     pass
                 time.sleep(1)
+            elif not took_screenshot and "desktop drawn" in log and os.path.exists(MONITOR_SOCK):
+                try:
+                    with socket.socket(socket.AF_UNIX) as mon:
+                        mon.settimeout(2)
+                        mon.connect(MONITOR_SOCK)
+                        mon.recv(4096)
+                        shot = os.path.join(ROOT, "target/desktop.ppm")
+                        mon.sendall(f"screendump {shot}\n".encode())
+                        time.sleep(0.5)
+                    took_screenshot = True
+                except OSError:
+                    pass
+                time.sleep(0.5)
             else:
                 time.sleep(0.2)
     finally:
@@ -146,6 +163,11 @@ def main():
         if marker not in log:
             print(f"FAIL: marker not in serial log: {marker}", file=sys.stderr)
             return 1
+    shot = os.path.join(ROOT, "target/desktop.ppm")
+    if not took_screenshot or not os.path.isfile(shot) or os.path.getsize(shot) < 10000:
+        print("FAIL: desktop screenshot missing or too small", file=sys.stderr)
+        return 1
+    print(f"Desktop screenshot: {shot} ({os.path.getsize(shot)} bytes)")
     print("PASS: FerrumOS milestones verified")
     return 0
 
