@@ -135,3 +135,7 @@ branch. This agent works only on exact-linux-tree. Never touch,
 edit, commit to, or push main or the other agent's code. Reading
 main to see what the other agent is doing is allowed, read-only.
 The other agent likewise does not touch this branch's code.
+This agent has the user's permission to adopt good ideas or code
+from the other agent's work and use them on this branch, rewritten
+in own Rust under the folder rules. Permission given only to this
+agent (user order, 2026-12-20).
