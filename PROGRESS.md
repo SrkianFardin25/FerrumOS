@@ -4,6 +4,7 @@ STATUS: IN PROGRESS
 
 ## Next
 
+- unit-028 — pipe capacity (Linux default 64 KiB, F_GETPIPE_SZ/F_SETPIPE_SZ)
 - unit-027 — epoll (epoll_create1, epoll_ctl, epoll_wait, epoll_pwait)
 
 ## Done

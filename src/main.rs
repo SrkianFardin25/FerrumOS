@@ -519,6 +519,7 @@ const ENOTEMPTY: i64 = 39;
 const EMFILE: i64 = 24;
 const ENFILE: i64 = 23;
 const EPIPE: i64 = 32;
+const EPERM: i64 = 1;
 
 /// Open flags (Linux values).
 const O_ACCMODE: u64 = 0o3;
@@ -539,11 +540,15 @@ const SYS_MAX_FDS: usize = 16;
 const SYS_PATH_MAX: usize = 64;
 const SYS_FILE_MAX: usize = 512;
 const SYS_BRK_MAX: usize = 65_536;
-/// Pipes (unit-025): one ring of PIPE_BUF bytes per pipe. Linux
-/// defaults to a 64 KiB pipe; the capacity differs, the semantics
-/// (atomic writes up to PIPE_BUF, blocking, EOF, SIGPIPE) match.
+/// Pipes (unit-025, capacity unit-028): one byte ring per pipe
+/// with the Linux default capacity of 64 KiB. F_SETPIPE_SZ may
+/// resize it between one page and PIPE_MAX_CAP, the Linux
+/// default /proc/sys/fs/pipe-max-size, rounding the request up
+/// to a power of two exactly as Linux does. Atomic writes up
+/// to PIPE_BUF, blocking, EOF and SIGPIPE match Linux.
 const MAX_PIPES: usize = 8;
-const PIPE_CAP: usize = 4096;
+const PIPE_DEFAULT_CAP: usize = 65_536;
+const PIPE_MAX_CAP: usize = 1_048_576;
 const PIPE_BUF: usize = 4096;
 
 /// Readiness (unit-026): Linux poll event bits. POLLERR, POLLHUP
@@ -646,8 +651,12 @@ struct Pipe {
     packet: bool,
     head: usize,
     len: usize,
-    buf: [u8; PIPE_CAP],
-    pkt_end: [u64; PIPE_CAP / 64],
+    /// Logical capacity (unit-028): the ring wraps at `cap`,
+    /// which F_SETPIPE_SZ may move between one page and
+    /// PIPE_MAX_CAP; the storage behind it is PIPE_MAX_CAP.
+    cap: usize,
+    buf: [u8; PIPE_MAX_CAP],
+    pkt_end: [u64; PIPE_MAX_CAP / 64],
 }
 
 impl Pipe {
@@ -657,11 +666,34 @@ impl Pipe {
             packet: false,
             head: 0,
             len: 0,
-            buf: [0; PIPE_CAP],
-            pkt_end: [0; PIPE_CAP / 64],
+            cap: PIPE_DEFAULT_CAP,
+            buf: [0; PIPE_MAX_CAP],
+            pkt_end: [0; PIPE_MAX_CAP / 64],
         }
     }
+
+    /// Return to the empty, default-capacity state without
+    /// materialising a whole Pipe value: at PIPE_MAX_CAP
+    /// storage that temporary would not fit any kernel stack.
+    /// Stale bytes in `buf` are unreachable while `len` is 0.
+    fn reset(&mut self) {
+        self.used = false;
+        self.packet = false;
+        self.head = 0;
+        self.len = 0;
+        self.cap = PIPE_DEFAULT_CAP;
+        self.pkt_end.fill(0);
+    }
 }
+
+/// Scratch for F_SETPIPE_SZ (unit-028): resizing relinearises
+/// the ring through here so the bytes and packet-end marks
+/// keep their order whatever the old head position was. The
+/// kernel is single-threaded and interrupt handlers never
+/// touch pipes, so one shared scratch is safe.
+static mut PIPE_RESIZE_BUF: [u8; PIPE_MAX_CAP] = [0; PIPE_MAX_CAP];
+static mut PIPE_RESIZE_PKT: [u64; PIPE_MAX_CAP / 64] =
+    [0; PIPE_MAX_CAP / 64];
 
 /// Kernel state behind the syscall ABI: files, descriptors, the
 /// current directory and the program break arena.
@@ -813,7 +845,7 @@ impl SyscallState {
                     .iter()
                     .any(|desc| desc.used && desc.kind != DESC_FILE && desc.pipe == pipe_idx);
                 if !still_open {
-                    self.pipes[pipe_idx] = Pipe::empty();
+                    self.pipes[pipe_idx].reset();
                 }
                 wake_pipe_waiters();
             }
@@ -1009,7 +1041,7 @@ fn do_read(
         let available = if pipe.packet {
             let mut n = 0;
             while n < pipe.len {
-                let at = (pipe.head + n) % PIPE_CAP;
+                let at = (pipe.head + n) % pipe.cap;
                 n += 1;
                 if pipe.pkt_end[at / 64] & (1u64 << (at % 64)) != 0 {
                     break;
@@ -1021,7 +1053,7 @@ fn do_read(
         };
         let n = core::cmp::min(count, available);
         let head = pipe.head;
-        let first = core::cmp::min(n, PIPE_CAP - head);
+        let first = core::cmp::min(n, pipe.cap - head);
         // Copy first, advance only on success: a faulting
         // buffer consumes nothing.
         let chunk = &state.pipes[desc.pipe].buf[head..head + first];
@@ -1040,10 +1072,10 @@ fn do_read(
         };
         let pipe = &mut state.pipes[desc.pipe];
         for i in 0..consumed {
-            let at = (pipe.head + i) % PIPE_CAP;
+            let at = (pipe.head + i) % pipe.cap;
             pipe.pkt_end[at / 64] &= !(1u64 << (at % 64));
         }
-        pipe.head = (pipe.head + consumed) % PIPE_CAP;
+        pipe.head = (pipe.head + consumed) % pipe.cap;
         pipe.len -= consumed;
         if pipe.len == 0 {
             pipe.head = 0;
@@ -1111,7 +1143,7 @@ fn do_write(
         if readers == 0 {
             return (IoOutcome::Done(-EPIPE), true);
         }
-        let space = PIPE_CAP - state.pipes[desc.pipe].len;
+        let space = state.pipes[desc.pipe].cap - state.pipes[desc.pipe].len;
         if space == 0 || (atomic && count > space) {
             if desc.nonblock {
                 return (IoOutcome::Done(-EAGAIN), false);
@@ -1120,8 +1152,8 @@ fn do_write(
         }
         let n = core::cmp::min(count, space);
         let pipe = &mut state.pipes[desc.pipe];
-        let tail = (pipe.head + pipe.len) % PIPE_CAP;
-        let first = core::cmp::min(n, PIPE_CAP - tail);
+        let tail = (pipe.head + pipe.len) % pipe.cap;
+        let first = core::cmp::min(n, pipe.cap - tail);
         if !input(0, &mut pipe.buf[tail..tail + first]) {
             return (IoOutcome::Done(-EFAULT), false);
         }
@@ -1132,11 +1164,11 @@ fn do_write(
             // Each PIPE_BUF-sized piece is one packet.
             let mut at = PIPE_BUF;
             while at < n {
-                let pos = (tail + at - 1) % PIPE_CAP;
+                let pos = (tail + at - 1) % pipe.cap;
                 pipe.pkt_end[pos / 64] |= 1u64 << (pos % 64);
                 at += PIPE_BUF;
             }
-            let pos = (tail + n - 1) % PIPE_CAP;
+            let pos = (tail + n - 1) % pipe.cap;
             pipe.pkt_end[pos / 64] |= 1u64 << (pos % 64);
         }
         pipe.len += n;
@@ -1190,7 +1222,7 @@ fn do_pipe(state: &mut SyscallState, flags: u64) -> Result<(i64, i64), i64> {
     if found < 2 {
         return Err(-ENFILE);
     }
-    state.pipes[pipe_idx] = Pipe::empty();
+    state.pipes[pipe_idx].reset();
     state.pipes[pipe_idx].used = true;
     state.pipes[pipe_idx].packet = flags & O_DIRECT != 0;
     let ends = [
@@ -1264,16 +1296,69 @@ fn do_dup2(state: &mut SyscallState, old_fd: u64, new_fd: u64) -> i64 {
     new_fd as i64
 }
 
+/// F_SETPIPE_SZ (unit-028), with the Linux rules verified
+/// against the host kernel: the argument is taken as an
+/// unsigned int, a value above 2^31 is -EINVAL, a value above
+/// pipe-max-size (PIPE_MAX_CAP here) is -EPERM, the request
+/// rounds up to a power of two with a one-page minimum, and
+/// shrinking below the bytes currently in the pipe is -EBUSY.
+/// A successful resize preserves the queued bytes and packet
+/// marks in order and wakes writers the new space may free.
+fn set_pipe_size(state: &mut SyscallState, pipe_idx: usize, arg: u64) -> i64 {
+    let size = u64::from(arg as u32);
+    if size > (1 << 31) {
+        return -EINVAL;
+    }
+    if size > PIPE_MAX_CAP as u64 {
+        return -EPERM;
+    }
+    let new_cap = (size as usize).next_power_of_two().max(PIPE_BUF);
+    {
+        let pipe = &mut state.pipes[pipe_idx];
+        if pipe.len > new_cap {
+            return -EBUSY;
+        }
+        if new_cap == pipe.cap {
+            return new_cap as i64;
+        }
+        // SAFETY: single-threaded kernel; interrupt handlers
+        // never touch pipes or this scratch, and no other
+        // reference to it is live.
+        let scratch =
+            unsafe { &mut *core::ptr::addr_of_mut!(PIPE_RESIZE_BUF) };
+        // SAFETY: as above, for the packet-mark scratch.
+        let scratch_pkt =
+            unsafe { &mut *core::ptr::addr_of_mut!(PIPE_RESIZE_PKT) };
+        for word in scratch_pkt.iter_mut() {
+            *word = 0;
+        }
+        for i in 0..pipe.len {
+            let at = (pipe.head + i) % pipe.cap;
+            scratch[i] = pipe.buf[at];
+            if pipe.pkt_end[at / 64] & (1u64 << (at % 64)) != 0 {
+                scratch_pkt[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        pipe.buf[..pipe.len].copy_from_slice(&scratch[..pipe.len]);
+        pipe.pkt_end.copy_from_slice(scratch_pkt);
+        pipe.head = 0;
+        pipe.cap = new_cap;
+    }
+    wake_pipe_waiters();
+    new_cap as i64
+}
+
 /// fcntl (unit-025, with the pipes it configures): F_DUPFD,
 /// F_GETFD/F_SETFD (close-on-exec), F_GETFL/F_SETFL (access
 /// mode, O_APPEND, O_NONBLOCK, O_DIRECT on a packet pipe),
-/// F_DUPFD_CLOEXEC and F_GETPIPE_SZ.
+/// F_DUPFD_CLOEXEC and F_GETPIPE_SZ/F_SETPIPE_SZ (unit-028).
 fn do_fcntl(state: &mut SyscallState, fd: u64, cmd: u64, arg: u64) -> i64 {
     const F_DUPFD: u64 = 0;
     const F_GETFD: u64 = 1;
     const F_SETFD: u64 = 2;
     const F_GETFL: u64 = 3;
     const F_SETFL: u64 = 4;
+    const F_SETPIPE_SZ: u64 = 1031;
     const F_GETPIPE_SZ: u64 = 1032;
     const F_DUPFD_CLOEXEC: u64 = 1030;
     if fd >= SYS_MAX_FDS as u64 || state.fds[fd as usize] == -1 {
@@ -1301,8 +1386,29 @@ fn do_fcntl(state: &mut SyscallState, fd: u64, cmd: u64, arg: u64) -> i64 {
                 }
             }
             F_SETFL => 0,
+            // Not a pipe: Linux answers -EBADF for both
+            // pipe-size commands on any other descriptor.
+            F_GETPIPE_SZ | F_SETPIPE_SZ => -EBADF,
             _ => -EINVAL,
         };
+    }
+    let desc_copy = state.descs[slot as usize];
+    match cmd {
+        F_GETPIPE_SZ => {
+            return if desc_copy.kind == DESC_FILE {
+                -EBADF
+            } else {
+                state.pipes[desc_copy.pipe].cap as i64
+            };
+        }
+        F_SETPIPE_SZ => {
+            return if desc_copy.kind == DESC_FILE {
+                -EBADF
+            } else {
+                set_pipe_size(state, desc_copy.pipe, arg)
+            };
+        }
+        _ => {}
     }
     let desc = &mut state.descs[slot as usize];
     match cmd {
@@ -1325,13 +1431,6 @@ fn do_fcntl(state: &mut SyscallState, fd: u64, cmd: u64, arg: u64) -> i64 {
             desc.append = arg & O_APPEND != 0;
             desc.nonblock = arg & O_NONBLOCK != 0;
             0
-        }
-        F_GETPIPE_SZ => {
-            if desc.kind == DESC_FILE {
-                -EINVAL
-            } else {
-                PIPE_CAP as i64
-            }
         }
         _ => -EINVAL,
     }
@@ -1459,7 +1558,7 @@ fn fd_poll_mask(state: &SyscallState, fd: i32) -> u16 {
                     let (readers, _) = state.pipe_refs(desc.pipe);
                     if readers == 0 {
                         POLLERR | POLLOUT | POLLWRNORM
-                    } else if state.pipes[desc.pipe].len < PIPE_CAP {
+                    } else if state.pipes[desc.pipe].len < state.pipes[desc.pipe].cap {
                         POLLOUT | POLLWRNORM
                     } else {
                         0
@@ -8939,7 +9038,12 @@ const SIGCHILD_CODE: &[u8] = &[
 /// and verified on the host; it runs as pid 1 with counters at
 /// 0x403080 and a pattern buffer at 0x403100: basic pipe/pipe2
 /// with lowest-fd allocation, FIFO order and partial reads,
-/// fcntl GETFL/GETFD/SETFL/F_DUPFD_CLOEXEC and F_GETPIPE_SZ,
+/// fcntl GETFL/GETFD/SETFL/F_DUPFD_CLOEXEC and F_GETPIPE_SZ
+/// (65536, the Linux default since unit-028; the capacity-
+/// dependent scenarios below first shrink their pipe to one
+/// page with F_SETPIPE_SZ through the helper appended after
+/// the strings, so their blocking and atomic checks keep
+/// testing a genuinely full pipe),
 /// FIFO fstat, ESPIPE, wrong-direction -EBADF, dup/dup2 sharing,
 /// bad pipe2 flags and pointer allocating nothing, O_NONBLOCK
 /// -EAGAIN, O_DIRECT packet reads discarding the packet rest;
@@ -8984,7 +9088,7 @@ const PIPE_CODE: &[u8] = &[
     0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x74, 0x0a, 0xbf,
     0x64, 0x00, 0x00, 0x00, 0xe9, 0x10, 0x15, 0x00, 0x00, 0xbf, 0x03, 0x00,
     0x00, 0x00, 0xbe, 0x08, 0x04, 0x00, 0x00, 0x31, 0xd2, 0xb8, 0x48, 0x00,
-    0x00, 0x00, 0x0f, 0x05, 0x48, 0x3d, 0x00, 0x10, 0x00, 0x00, 0x74, 0x0a,
+    0x00, 0x00, 0x0f, 0x05, 0x48, 0x3d, 0x00, 0x00, 0x01, 0x00, 0x74, 0x0a,
     0xbf, 0x65, 0x00, 0x00, 0x00, 0xe9, 0xeb, 0x14, 0x00, 0x00, 0xbf, 0x03,
     0x00, 0x00, 0x00, 0x48, 0xc7, 0xc6, 0x00, 0x31, 0x40, 0x00, 0xb8, 0x05,
     0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x74, 0x0a, 0xbf,
@@ -9119,8 +9223,8 @@ const PIPE_CODE: &[u8] = &[
     0x00, 0x00, 0xe9, 0xca, 0x0e, 0x00, 0x00, 0x48, 0x8d, 0x35, 0x45, 0x0f,
     0x00, 0x00, 0xba, 0x29, 0x00, 0x00, 0x00, 0xe8, 0x7a, 0x0e, 0x00, 0x00,
     0x48, 0xc7, 0xc7, 0x00, 0x31, 0x40, 0x00, 0xbe, 0x68, 0x10, 0x00, 0x00,
-    0xe8, 0x76, 0x0e, 0x00, 0x00, 0x48, 0x8d, 0x3b, 0xb8, 0x16, 0x00, 0x00,
-    0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x74, 0x0a, 0xbf, 0x93, 0x00,
+    0xe8, 0x76, 0x0e, 0x00, 0x00, 0x31, 0xf6, 0xe8, 0x49, 0x10, 0x00, 0x00,
+    0x90, 0x90, 0x90, 0x48, 0x83, 0xf8, 0x00, 0x74, 0x0a, 0xbf, 0x93, 0x00,
     0x00, 0x00, 0xe9, 0x8e, 0x0e, 0x00, 0x00, 0xb8, 0x39, 0x00, 0x00, 0x00,
     0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x84, 0xdc, 0x0a, 0x00, 0x00,
     0x49, 0x89, 0xc5, 0xbf, 0x03, 0x00, 0x00, 0x00, 0xb8, 0x03, 0x00, 0x00,
@@ -9139,8 +9243,8 @@ const PIPE_CODE: &[u8] = &[
     0x96, 0x00, 0x00, 0x00, 0xe9, 0xd8, 0x0d, 0x00, 0x00, 0x48, 0x8d, 0x35,
     0x7c, 0x0e, 0x00, 0x00, 0xba, 0x28, 0x00, 0x00, 0x00, 0xe8, 0x88, 0x0d,
     0x00, 0x00, 0x48, 0xc7, 0xc7, 0x00, 0x31, 0x40, 0x00, 0xbe, 0x88, 0x13,
-    0x00, 0x00, 0xe8, 0x84, 0x0d, 0x00, 0x00, 0x48, 0x8d, 0x3b, 0xb8, 0x16,
-    0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x74, 0x0a, 0xbf,
+    0x00, 0x00, 0xe8, 0x84, 0x0d, 0x00, 0x00, 0x31, 0xf6, 0xe8, 0x57, 0x0f,
+    0x00, 0x00, 0x90, 0x90, 0x90, 0x48, 0x83, 0xf8, 0x00, 0x74, 0x0a, 0xbf,
     0x97, 0x00, 0x00, 0x00, 0xe9, 0x9c, 0x0d, 0x00, 0x00, 0xb8, 0x39, 0x00,
     0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x84, 0xab, 0x0a,
     0x00, 0x00, 0x49, 0x89, 0xc5, 0xbf, 0x03, 0x00, 0x00, 0x00, 0xb8, 0x03,
@@ -9156,8 +9260,8 @@ const PIPE_CODE: &[u8] = &[
     0xe9, 0x10, 0x0d, 0x00, 0x00, 0x48, 0x8d, 0x35, 0xdc, 0x0d, 0x00, 0x00,
     0xba, 0x26, 0x00, 0x00, 0x00, 0xe8, 0xc0, 0x0c, 0x00, 0x00, 0x48, 0xc7,
     0xc7, 0x00, 0x31, 0x40, 0x00, 0xbe, 0x68, 0x10, 0x00, 0x00, 0xe8, 0xbc,
-    0x0c, 0x00, 0x00, 0x48, 0x8d, 0x3b, 0xbe, 0x00, 0x08, 0x00, 0x00, 0xb8,
-    0x25, 0x01, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x74, 0x0a,
+    0x0c, 0x00, 0x00, 0xbe, 0x00, 0x08, 0x00, 0x00, 0xe8, 0x8c, 0x0e, 0x00,
+    0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x48, 0x83, 0xf8, 0x00, 0x74, 0x0a,
     0xbf, 0x9a, 0x00, 0x00, 0x00, 0xe9, 0xcf, 0x0c, 0x00, 0x00, 0xbf, 0x04,
     0x00, 0x00, 0x00, 0x48, 0xc7, 0xc6, 0x00, 0x31, 0x40, 0x00, 0xba, 0x00,
     0x10, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x3d,
@@ -9238,8 +9342,8 @@ const PIPE_CODE: &[u8] = &[
     0x73, 0x10, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0xb8, 0x3d, 0x00, 0x00, 0x00,
     0x0f, 0x05, 0x4c, 0x39, 0xe8, 0x74, 0x0a, 0xbf, 0xaf, 0x00, 0x00, 0x00,
     0xe9, 0x20, 0x09, 0x00, 0x00, 0x83, 0x7b, 0x10, 0x0d, 0x74, 0x0a, 0xbf,
-    0xaf, 0x00, 0x00, 0x00, 0xe9, 0x10, 0x09, 0x00, 0x00, 0x48, 0x8d, 0x3b,
-    0xb8, 0x16, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x74,
+    0xaf, 0x00, 0x00, 0x00, 0xe9, 0x10, 0x09, 0x00, 0x00, 0x31, 0xf6, 0xe8,
+    0xb1, 0x0a, 0x00, 0x00, 0x90, 0x90, 0x90, 0x48, 0x83, 0xf8, 0x00, 0x74,
     0x0a, 0xbf, 0xb0, 0x00, 0x00, 0x00, 0xe9, 0xf6, 0x08, 0x00, 0x00, 0xbf,
     0x04, 0x00, 0x00, 0x00, 0x48, 0xc7, 0xc6, 0x00, 0x31, 0x40, 0x00, 0xba,
     0x00, 0x10, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48,
@@ -9467,7 +9571,11 @@ const PIPE_CODE: &[u8] = &[
     0x78, 0x65, 0x63, 0x20, 0x4f, 0x4b, 0x0a, 0x46, 0x65, 0x72, 0x72, 0x75,
     0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x70, 0x69, 0x70, 0x65, 0x20, 0x45, 0x4d,
     0x46, 0x49, 0x4c, 0x45, 0x20, 0x72, 0x65, 0x63, 0x6f, 0x76, 0x65, 0x72,
-    0x79, 0x20, 0x4f, 0x4b, 0x0a,
+    0x79, 0x20, 0x4f, 0x4b, 0x0a, 0x48, 0x8d, 0x3b, 0xb8, 0x25, 0x01, 0x00,
+    0x00, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x75, 0x26, 0xbf, 0x04, 0x00, 0x00,
+    0x00, 0xbe, 0x07, 0x04, 0x00, 0x00, 0xba, 0x00, 0x10, 0x00, 0x00, 0xb8,
+    0x48, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x3d, 0x00, 0x10, 0x00, 0x00,
+    0x74, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0x31, 0xc0, 0xc3,
 ];
 
 /// Unit-026 readiness program: a ring-3 program that checks
@@ -9479,7 +9587,9 @@ const PIPE_CODE: &[u8] = &[
 /// mask atomically (a signal blocked outside but unblocked
 /// inside interrupts at once, the outside mask is restored,
 /// and a plain timeout elapses with the remaining time
-/// written back and the sets cleared); a full pipe reporting
+/// written back and the sets cleared); a full pipe (shrunk
+/// to one page with F_SETPIPE_SZ since unit-028, through the
+/// helper appended after the strings) reporting
 /// not-writable until drained; and exact validation errors
 /// (-EINVAL, -EFAULT, -EBADF). Each mismatch exits with its
 /// own code (120-194), so a failure names the broken check.
@@ -9741,8 +9851,8 @@ const READY_CODE: &[u8] = &[
     0xde, 0x48, 0x89, 0xda, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x0f, 0x85, 0xe2,
     0x05, 0x00, 0x00, 0x8b, 0x44, 0x24, 0x28, 0x83, 0xf8, 0x02, 0x0f, 0x8e,
     0xcb, 0x05, 0x00, 0x00, 0x48, 0x63, 0x7c, 0x24, 0x2c, 0x83, 0xc0, 0x01,
-    0x39, 0xc7, 0x0f, 0x85, 0xbb, 0x05, 0x00, 0x00, 0x41, 0xbd, 0x00, 0x31,
-    0x40, 0x00, 0xb9, 0x00, 0x41, 0x40, 0x00, 0x48, 0xba, 0x7a, 0x7a, 0x7a,
+    0x39, 0xc7, 0x0f, 0x85, 0xbb, 0x05, 0x00, 0x00, 0xe8, 0x62, 0x09, 0x00,
+    0x00, 0x90, 0xb9, 0x00, 0x41, 0x40, 0x00, 0x48, 0xba, 0x7a, 0x7a, 0x7a,
     0x7a, 0x7a, 0x7a, 0x7a, 0x7a, 0x4c, 0x89, 0xe8, 0x0f, 0x1f, 0x40, 0x00,
     0x48, 0x89, 0x10, 0x48, 0x83, 0xc0, 0x10, 0x48, 0x89, 0x50, 0xf8, 0x48,
     0x39, 0xc1, 0x75, 0xf0, 0x41, 0xbc, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31,
@@ -9942,7 +10052,10 @@ const READY_CODE: &[u8] = &[
     0x0a, 0x00, 0x00, 0x00, 0x46, 0x65, 0x72, 0x72, 0x75, 0x6d, 0x4f, 0x53,
     0x3a, 0x20, 0x72, 0x65, 0x61, 0x64, 0x69, 0x6e, 0x65, 0x73, 0x73, 0x20,
     0x76, 0x61, 0x6c, 0x69, 0x64, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x20, 0x4f,
-    0x4b, 0x0a, 0x00,
+    0x4b, 0x0a, 0x00, 0x41, 0xbd, 0x00, 0x31, 0x40, 0x00, 0x8b, 0x7c, 0x24,
+    0x34, 0xbe, 0x07, 0x04, 0x00, 0x00, 0xba, 0x00, 0x10, 0x00, 0x00, 0xb8,
+    0x48, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x3d, 0x00, 0x10, 0x00, 0x00,
+    0x75, 0x01, 0xc3, 0xe9, 0x2b, 0xfc, 0xff, 0xff,
 ];
 
 const MAX_PROCS: usize = 8;
@@ -12878,6 +12991,310 @@ fn readiness_check() -> bool {
     }
 }
 
+/// Unit-028 check: pipe capacity. A new pipe holds the Linux
+/// default 64 KiB and F_GETPIPE_SZ says so on both ends;
+/// F_SETPIPE_SZ rounds up to a power of two with a one-page
+/// minimum, refuses above pipe-max-size with -EPERM and above
+/// 2^31 with -EINVAL, and refuses to shrink below the queued
+/// bytes with -EBUSY; a resize preserves the queued sequence
+/// (and packet boundaries) even when the ring has wrapped; a
+/// full default pipe refuses further writes with -EAGAIN and
+/// reports not-writable to poll until space frees; and the
+/// size commands on a non-pipe are -EBADF. Every expectation
+/// was verified against the host Linux kernel first.
+fn pipe_capacity_check() -> bool {
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !($cond) {
+                serial_write($msg);
+                return false;
+            }
+        };
+    }
+    const F_SETPIPE_SZ: u64 = 1031;
+    const F_GETPIPE_SZ: u64 = 1032;
+    fn fcntl(fd: i32, cmd: u64, arg: u64) -> i64 {
+        sys(SYS_FCNTL, fd as u64, cmd, arg)
+    }
+    // Write `count` pattern bytes starting at sequence offset
+    // `start` (byte value is the offset modulo 251), in chunks.
+    fn write_pattern(fd: i32, start: usize, count: usize) -> bool {
+        let mut done = 0;
+        while done < count {
+            let mut chunk = [0u8; 4096];
+            let n = core::cmp::min(count - done, chunk.len());
+            for (i, byte) in chunk[..n].iter_mut().enumerate() {
+                *byte = ((start + done + i) % 251) as u8;
+            }
+            if sys(SYS_WRITE, fd as u64, chunk.as_ptr() as u64, n as u64)
+                != n as i64
+            {
+                return false;
+            }
+            done += n;
+        }
+        true
+    }
+    // Read `count` bytes and verify the same pattern sequence.
+    fn read_pattern(fd: i32, start: usize, count: usize) -> bool {
+        let mut done = 0;
+        while done < count {
+            let mut chunk = [0u8; 4096];
+            let n = core::cmp::min(count - done, chunk.len());
+            if sys(
+                SYS_READ,
+                fd as u64,
+                chunk.as_mut_ptr() as u64,
+                n as u64,
+            ) != n as i64
+            {
+                return false;
+            }
+            for (i, &byte) in chunk[..n].iter().enumerate() {
+                if byte != ((start + done + i) % 251) as u8 {
+                    return false;
+                }
+            }
+            done += n;
+        }
+        true
+    }
+
+    // Default capacity and resize rounding, on both ends.
+    let mut fds = [0i32; 2];
+    check!(
+        syscall(
+            SYS_PIPE2,
+            [fds.as_mut_ptr() as u64, O_NONBLOCK, 0, 0, 0, 0]
+        ) == 0,
+        "FerrumOS: pipe capacity pipe failed\n"
+    );
+    let (r, w) = (fds[0], fds[1]);
+    check!(
+        fcntl(r, F_GETPIPE_SZ, 0) == 65_536
+            && fcntl(w, F_GETPIPE_SZ, 0) == 65_536,
+        "FerrumOS: pipe default capacity mismatch\n"
+    );
+    for (arg, want) in [
+        (0u64, 4096i64),
+        (1, 4096),
+        (4095, 4096),
+        (4096, 4096),
+        (4097, 8192),
+        (8193, 16_384),
+        (65_537, 131_072),
+        (1_048_576, 1_048_576),
+    ] {
+        check!(
+            fcntl(w, F_SETPIPE_SZ, arg) == want
+                && fcntl(r, F_GETPIPE_SZ, 0) == want,
+            "FerrumOS: pipe resize rounding mismatch\n"
+        );
+    }
+    serial_write("FerrumOS: pipe capacity resize rounding OK\n");
+
+    // Errors leave the capacity unchanged.
+    check!(
+        fcntl(w, F_SETPIPE_SZ, 1_048_577) == -EPERM
+            && fcntl(w, F_SETPIPE_SZ, 0x8000_0000) == -EPERM
+            && fcntl(w, F_SETPIPE_SZ, u64::MAX) == -EINVAL
+            && fcntl(r, F_GETPIPE_SZ, 0) == 1_048_576,
+        "FerrumOS: pipe resize error mismatch\n"
+    );
+    check!(
+        fcntl(0, F_GETPIPE_SZ, 0) == -EBADF
+            && fcntl(1, F_SETPIPE_SZ, 4096) == -EBADF
+            && fcntl(15, F_GETPIPE_SZ, 0) == -EBADF,
+        "FerrumOS: pipe size non-pipe mismatch\n"
+    );
+    let file_fd = sys(
+        SYS_OPEN,
+        c"/pipecap.txt".as_ptr() as u64,
+        O_RDWR | O_CREAT | O_TRUNC,
+        0o644,
+    );
+    check!(file_fd >= 3, "FerrumOS: pipe capacity open failed\n");
+    check!(
+        fcntl(file_fd as i32, F_GETPIPE_SZ, 0) == -EBADF
+            && fcntl(file_fd as i32, F_SETPIPE_SZ, u64::MAX) == -EBADF,
+        "FerrumOS: pipe size file mismatch\n"
+    );
+    check!(
+        sys(SYS_CLOSE, file_fd as u64, 0, 0) == 0
+            && sys(SYS_UNLINK, c"/pipecap.txt".as_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: pipe capacity file cleanup failed\n"
+    );
+    serial_write("FerrumOS: pipe capacity errors OK\n");
+
+    // Resize with a wrapped ring: queued bytes keep their
+    // order, shrinking below them is -EBUSY.
+    check!(
+        fcntl(w, F_SETPIPE_SZ, 8192) == 8192,
+        "FerrumOS: pipe shrink to 8192 failed\n"
+    );
+    check!(
+        write_pattern(w, 0, 6000) && read_pattern(r, 0, 4000),
+        "FerrumOS: pipe wrapped write/read failed\n"
+    );
+    check!(
+        write_pattern(w, 6000, 5000),
+        "FerrumOS: pipe wrapped refill failed\n"
+    );
+    check!(
+        fcntl(w, F_SETPIPE_SZ, 4096) == -EBUSY
+            && fcntl(r, F_GETPIPE_SZ, 0) == 8192,
+        "FerrumOS: pipe shrink busy mismatch\n"
+    );
+    check!(
+        fcntl(w, F_SETPIPE_SZ, 16_384) == 16_384
+            && read_pattern(r, 4000, 7000),
+        "FerrumOS: pipe resize data mismatch\n"
+    );
+    let mut byte = [0u8; 1];
+    check!(
+        sys(SYS_READ, r as u64, byte.as_mut_ptr() as u64, 1) == -EAGAIN,
+        "FerrumOS: pipe resize empty mismatch\n"
+    );
+    check!(
+        sys(SYS_CLOSE, r as u64, 0, 0) == 0
+            && sys(SYS_CLOSE, w as u64, 0, 0) == 0,
+        "FerrumOS: pipe capacity close failed\n"
+    );
+
+    // Packet boundaries survive a resize too.
+    check!(
+        syscall(
+            SYS_PIPE2,
+            [
+                fds.as_mut_ptr() as u64,
+                O_NONBLOCK | O_DIRECT,
+                0,
+                0,
+                0,
+                0
+            ]
+        ) == 0,
+        "FerrumOS: pipe packet pipe failed\n"
+    );
+    let (r, w) = (fds[0], fds[1]);
+    let packet_a = [b'a'; 100];
+    let packet_b = [b'b'; 100];
+    check!(
+        sys(SYS_WRITE, w as u64, packet_a.as_ptr() as u64, 100) == 100
+            && sys(SYS_WRITE, w as u64, packet_b.as_ptr() as u64, 100)
+                == 100,
+        "FerrumOS: pipe packet write failed\n"
+    );
+    let mut small = [0u8; 10];
+    check!(
+        sys(SYS_READ, r as u64, small.as_mut_ptr() as u64, 10) == 10
+            && small == [b'a'; 10],
+        "FerrumOS: pipe packet first read mismatch\n"
+    );
+    check!(
+        fcntl(w, F_SETPIPE_SZ, 4096) == 4096,
+        "FerrumOS: pipe packet resize failed\n"
+    );
+    let mut packet = [0u8; 100];
+    check!(
+        sys(SYS_READ, r as u64, packet.as_mut_ptr() as u64, 100) == 100
+            && packet == packet_b,
+        "FerrumOS: pipe packet resize mismatch\n"
+    );
+    check!(
+        sys(SYS_CLOSE, r as u64, 0, 0) == 0
+            && sys(SYS_CLOSE, w as u64, 0, 0) == 0,
+        "FerrumOS: pipe packet close failed\n"
+    );
+    serial_write("FerrumOS: pipe capacity data preserved OK\n");
+
+    // A default pipe really holds 64 KiB: full means -EAGAIN
+    // for a single byte and for an atomic write alike, poll
+    // reports not-writable, and freeing 200 bytes lets an
+    // atomic 200-byte write in whole.
+    check!(
+        syscall(
+            SYS_PIPE2,
+            [fds.as_mut_ptr() as u64, O_NONBLOCK, 0, 0, 0, 0]
+        ) == 0,
+        "FerrumOS: pipe default pipe failed\n"
+    );
+    let (r, w) = (fds[0], fds[1]);
+    check!(
+        write_pattern(w, 0, 65_536),
+        "FerrumOS: pipe default fill failed\n"
+    );
+    check!(
+        sys(SYS_WRITE, w as u64, b"x".as_ptr() as u64, 1) == -EAGAIN,
+        "FerrumOS: pipe default full mismatch\n"
+    );
+    let atomic = [b'y'; 200];
+    check!(
+        sys(SYS_WRITE, w as u64, atomic.as_ptr() as u64, 200) == -EAGAIN,
+        "FerrumOS: pipe default atomic full mismatch\n"
+    );
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: u16,
+        revents: u16,
+    }
+    let mut entry = PollFd { fd: w, events: POLLOUT, revents: 0x1234 };
+    check!(
+        sys(SYS_POLL, core::ptr::addr_of_mut!(entry) as u64, 1, 0) == 0
+            && entry.revents == 0,
+        "FerrumOS: pipe default full poll mismatch\n"
+    );
+    check!(
+        read_pattern(r, 0, 200),
+        "FerrumOS: pipe default drain failed\n"
+    );
+    entry.revents = 0;
+    check!(
+        sys(SYS_POLL, core::ptr::addr_of_mut!(entry) as u64, 1, 0) == 1
+            && entry.revents == POLLOUT,
+        "FerrumOS: pipe default space poll mismatch\n"
+    );
+    check!(
+        sys(SYS_WRITE, w as u64, atomic.as_ptr() as u64, 200) == 200,
+        "FerrumOS: pipe default atomic refill failed\n"
+    );
+    check!(
+        read_pattern(r, 200, 65_336),
+        "FerrumOS: pipe default sequence mismatch\n"
+    );
+    let mut tail = [0u8; 200];
+    check!(
+        sys(SYS_READ, r as u64, tail.as_mut_ptr() as u64, 200) == 200
+            && tail == atomic,
+        "FerrumOS: pipe default tail mismatch\n"
+    );
+    check!(
+        sys(SYS_CLOSE, w as u64, 0, 0) == 0
+            && sys(SYS_READ, r as u64, byte.as_mut_ptr() as u64, 1) == 0
+            && sys(SYS_CLOSE, r as u64, 0, 0) == 0,
+        "FerrumOS: pipe default EOF mismatch\n"
+    );
+    serial_write("FerrumOS: pipe capacity default 65536 OK\n");
+
+    // Nothing left open behind the check.
+    // SAFETY: single-threaded kernel; no other reference to
+    // the syscall state is live here.
+    let state = unsafe { &*core::ptr::addr_of!(SYSCALL_STATE) };
+    let open_pipes = state.pipes.iter().filter(|pipe| pipe.used).count();
+    let open_pipe_descs = state
+        .descs
+        .iter()
+        .filter(|desc| desc.used && desc.kind != DESC_FILE)
+        .count();
+    check!(
+        open_pipes == 0 && open_pipe_descs == 0,
+        "FerrumOS: pipe capacity table not clean\n"
+    );
+    serial_write("FerrumOS: unit-028 verified\n");
+    true
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -13027,6 +13444,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !readiness_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !pipe_capacity_check() {
         debug_exit(0x11);
         halt_loop()
     }
