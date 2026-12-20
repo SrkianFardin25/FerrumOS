@@ -135,6 +135,13 @@ EXPECTED = [
     "FerrumOS: ring3 read kernel page SIGSEGV OK",
     "FerrumOS: ring3 privileged instruction #GP OK",
     "unit-022 verified",
+    "Hello from execve child",
+    "FerrumOS: fork execve wait exit 42 OK",
+    "FerrumOS: execve failure preserves caller OK",
+    "FerrumOS: wait signal status SIGSEGV OK",
+    "FerrumOS: wait WNOHANG ECHILD rusage OK",
+    "FerrumOS: process table clean OK",
+    "unit-023 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.

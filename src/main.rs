@@ -459,6 +459,9 @@ const SYS_SCHED_YIELD: u64 = 24;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_GETPID: u64 = 39;
+const SYS_FORK: u64 = 57;
+const SYS_EXECVE: u64 = 59;
+const SYS_WAIT4: u64 = 61;
 const SYS_UNAME: u64 = 63;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
@@ -480,6 +483,9 @@ const SYS_EXIT_GROUP: u64 = 231;
 /// exactly as the Linux kernel returns it in rax.
 const ENOENT: i64 = 2;
 const ENOEXEC: i64 = 8;
+const ECHILD: i64 = 10;
+const EAGAIN: i64 = 11;
+const EACCES: i64 = 13;
 const EBADF: i64 = 9;
 const EFAULT: i64 = 14;
 const EBUSY: i64 = 16;
@@ -491,6 +497,7 @@ const ENOSPC: i64 = 28;
 const ESPIPE: i64 = 29;
 const ERANGE: i64 = 34;
 const ENAMETOOLONG: i64 = 36;
+const E2BIG: i64 = 7;
 const ENOSYS: i64 = 38;
 const ENOTEMPTY: i64 = 39;
 
@@ -671,9 +678,17 @@ impl SyscallState {
     }
 }
 
-/// The single process's syscall state. FerrumOS runs one user
-/// program at a time until ring 3 processes arrive (unit-022).
+/// The syscall state of the process currently running. The file
+/// table is shared by every process (one filesystem); the
+/// descriptor table and current directory are saved and restored
+/// per process by the unit-023 process model, so fork duplicates
+/// them and execve preserves them, as on Linux.
 static mut SYSCALL_STATE: SyscallState = SyscallState::new();
+
+/// Identity of the process currently running, for getpid and
+/// getppid. The kernel's own checks run as pid 1 with no parent.
+static mut CURRENT_PID: u64 = 1;
+static mut CURRENT_PPID: u64 = 0;
 
 /// Copy a NUL-terminated user string into `out`, returning its length.
 fn read_cstr(ptr: u64, out: &mut [u8; 128]) -> Result<usize, i64> {
@@ -702,7 +717,18 @@ fn read_cstr(ptr: u64, out: &mut [u8; 128]) -> Result<usize, i64> {
 fn resolve_path(state: &SyscallState, ptr: u64, out: &mut [u8; SYS_PATH_MAX]) -> Result<usize, i64> {
     let mut raw = [0u8; 128];
     let raw_len = read_cstr(ptr, &mut raw)?;
-    if raw_len == 0 {
+    resolve_path_bytes(state, &raw[..raw_len], out)
+}
+
+/// The path folding itself, on bytes already copied from the
+/// caller. execve (unit-023) copies its path through the user
+/// page tables first, then resolves it here.
+fn resolve_path_bytes(
+    state: &SyscallState,
+    raw: &[u8],
+    out: &mut [u8; SYS_PATH_MAX],
+) -> Result<usize, i64> {
+    if raw.is_empty() {
         return Err(-ENOENT);
     }
     let mut len;
@@ -713,7 +739,7 @@ fn resolve_path(state: &SyscallState, ptr: u64, out: &mut [u8; SYS_PATH_MAX]) ->
         out[..state.cwd_len].copy_from_slice(&state.cwd[..state.cwd_len]);
         len = state.cwd_len;
     }
-    for component in raw[..raw_len].split(|&byte| byte == b'/') {
+    for component in raw.split(|&byte| byte == b'/') {
         if component.is_empty() || component == b"." {
             continue;
         }
@@ -1054,8 +1080,14 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
             }
             new_fd as i64
         }
-        SYS_GETPID | SYS_GETTID => 1,
-        SYS_GETPPID => 0,
+        // SAFETY: single-threaded kernel; the process model sets
+        // these before running a process and restores pid 1 after.
+        SYS_GETPID | SYS_GETTID => unsafe {
+            core::ptr::addr_of!(CURRENT_PID).read_volatile() as i64
+        },
+        SYS_GETPPID => unsafe {
+            core::ptr::addr_of!(CURRENT_PPID).read_volatile() as i64
+        },
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
         SYS_UNAME => fill_uname(args[0]),
         SYS_GETCWD => {
@@ -6090,6 +6122,51 @@ core::arch::global_asm!(
     "je ferrum_syscall_exit",
     "cmp rax, 231",
     "je ferrum_syscall_exit",
+    // Unit-023 process calls (fork, execve, wait4) cannot be
+    // answered inside the call: fork must snapshot the caller,
+    // a blocking wait must switch to the child, and a successful
+    // execve never returns. When the process scheduler is active
+    // they save the full user context and unwind to it, the way
+    // Linux's do_fork/do_execve/do_wait run in process context.
+    // Outside the scheduler they fall through to the dispatch,
+    // which answers -ENOSYS.
+    "mov qword ptr [rip + ferrum_proc_event], rax",
+    "cmp rax, 57",
+    "je ferrum_syscall_process",
+    "cmp rax, 59",
+    "je ferrum_syscall_process",
+    "cmp rax, 61",
+    "je ferrum_syscall_process",
+    "jmp ferrum_syscall_dispatch_path",
+    "ferrum_syscall_process:",
+    "cmp byte ptr [rip + ferrum_proc_mode], 0",
+    "je ferrum_syscall_dispatch_path",
+    // Save the user context (UserContext layout) for the
+    // scheduler: return RIP is rcx, RFLAGS is r11, the user
+    // stack pointer was saved in the per-CPU area at entry.
+    "mov qword ptr [rip + ferrum_saved_context + 0], rcx",
+    "mov rax, qword ptr gs:[8]",
+    "mov qword ptr [rip + ferrum_saved_context + 8], rax",
+    "mov qword ptr [rip + ferrum_saved_context + 16], r11",
+    "mov rax, qword ptr [rip + ferrum_proc_event]",
+    "mov qword ptr [rip + ferrum_saved_context + 24], rax",
+    "mov qword ptr [rip + ferrum_saved_context + 32], rbx",
+    "mov qword ptr [rip + ferrum_saved_context + 40], rcx",
+    "mov qword ptr [rip + ferrum_saved_context + 48], rdx",
+    "mov qword ptr [rip + ferrum_saved_context + 56], rsi",
+    "mov qword ptr [rip + ferrum_saved_context + 64], rdi",
+    "mov qword ptr [rip + ferrum_saved_context + 72], rbp",
+    "mov qword ptr [rip + ferrum_saved_context + 80], r8",
+    "mov qword ptr [rip + ferrum_saved_context + 88], r9",
+    "mov qword ptr [rip + ferrum_saved_context + 96], r10",
+    "mov qword ptr [rip + ferrum_saved_context + 104], r11",
+    "mov qword ptr [rip + ferrum_saved_context + 112], r12",
+    "mov qword ptr [rip + ferrum_saved_context + 120], r13",
+    "mov qword ptr [rip + ferrum_saved_context + 128], r14",
+    "mov qword ptr [rip + ferrum_saved_context + 136], r15",
+    "mov qword ptr [rip + ferrum_user_result_kind], 4",
+    "jmp ferrum_user_abort",
+    "ferrum_syscall_dispatch_path:",
     // Preserve every register the Linux syscall ABI preserves.
     // rax is the result, rcx (return RIP) and r11 (RFLAGS) are
     // the documented clobbers of the syscall instruction itself.
@@ -6212,6 +6289,13 @@ core::arch::global_asm!(
     "ferrum_user_fault_error: .quad 0",
     ".global ferrum_gp_count",
     "ferrum_gp_count: .long 0",
+    ".global ferrum_proc_mode",
+    "ferrum_proc_mode: .byte 0",
+    ".balign 8",
+    ".global ferrum_proc_event",
+    "ferrum_proc_event: .quad 0",
+    ".global ferrum_saved_context",
+    "ferrum_saved_context: .skip 144",
 );
 
 extern "C" {
@@ -6222,6 +6306,9 @@ extern "C" {
     static ferrum_user_exit_code: u64;
     static ferrum_user_result_kind: u64;
     static ferrum_user_fault_error: u64;
+    static ferrum_proc_mode: u8;
+    static ferrum_proc_event: u64;
+    static ferrum_saved_context: UserContext;
 }
 
 /// Read a model-specific register.
@@ -6601,6 +6688,21 @@ unsafe fn reset_user_address_space() {
 /// # Safety
 /// Interrupts must be off and no user program may be running.
 unsafe fn load_elf(image: &[u8]) -> Result<LoadedElf, i64> {
+    // SAFETY: same contract as load_elf_args.
+    unsafe { load_elf_args(image, &[b"hello-elf"], &[]) }
+}
+
+/// Load an ELF image with a caller-supplied argv and envp, the
+/// execve path (unit-023). The strings are copied onto the new
+/// initial stack; the caller keeps nothing of the old image.
+///
+/// # Safety
+/// Interrupts must be off and no user program may be running.
+unsafe fn load_elf_args(
+    image: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<LoadedElf, i64> {
     // Header validation, mirroring the checks Linux makes before
     // it trusts a single field of the image.
     if image.len() < 64
@@ -6761,36 +6863,64 @@ unsafe fn load_elf(image: &[u8]) -> Result<LoadedElf, i64> {
         }
         // Initial stack: one writable, non-executable page with an
         // unmapped guard page below it, holding the Linux layout
-        // argc, argv[], NULL, envp NULL, auxv pairs, AT_NULL, and
-        // the argv[0] string at the top.
+        // argc, argv[], NULL, envp[], NULL, auxv pairs, AT_NULL,
+        // with the argument and environment strings at the top.
         let stack_frame = alloc_user_frame().ok_or(-ENOSPC)?;
         let mut stack_flags = PAGE_WRITABLE;
         if nx {
             stack_flags |= PAGE_NX;
         }
         map_user_page(USER_STACK_TOP - 4096, stack_frame as u64, stack_flags)?;
-        let name = b"hello-elf\0";
-        let name_addr = USER_STACK_TOP - 16;
-        core::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            stack_frame.add((name_addr - (USER_STACK_TOP - 4096)) as usize),
-            name.len(),
-        );
+        // Copy the strings down from the top of the stack page.
+        let mut cursor = USER_STACK_TOP;
+        let mut env_addrs = [0u64; 8];
+        let mut arg_addrs = [0u64; 8];
+        if argv.len() > 8 || envp.len() > 8 {
+            return Err(-E2BIG);
+        }
+        for (i, value) in envp.iter().enumerate().rev() {
+            cursor = (cursor - (value.len() + 1) as u64) & !0xF;
+            let at = stack_frame
+                .add((cursor - (USER_STACK_TOP - 4096)) as usize);
+            core::ptr::copy_nonoverlapping(value.as_ptr(), at, value.len());
+            at.add(value.len()).write(0);
+            env_addrs[i] = cursor;
+        }
+        for (i, value) in argv.iter().enumerate().rev() {
+            cursor = (cursor - (value.len() + 1) as u64) & !0xF;
+            let at = stack_frame
+                .add((cursor - (USER_STACK_TOP - 4096)) as usize);
+            core::ptr::copy_nonoverlapping(value.as_ptr(), at, value.len());
+            at.add(value.len()).write(0);
+            arg_addrs[i] = cursor;
+        }
         // AT_PAGESZ, AT_ENTRY, AT_UID, AT_EUID, AT_GID, AT_EGID.
         let auxv: [u64; 14] = [
             6, 4096, 9, entry, 11, 0, 12, 0, 13, 0, 14, 0, 0, 0,
         ];
-        let word_count = 1 + 2 + 1 + auxv.len();
-        let stack_pointer = (name_addr - (word_count as u64) * 8) & !0xF;
+        let word_count = 1 + (argv.len() + 1) + (envp.len() + 1) + auxv.len();
+        let stack_pointer = (cursor - (word_count as u64) * 8) & !0xF;
         let words = stack_frame
             .add((stack_pointer - (USER_STACK_TOP - 4096)) as usize)
             as *mut u64;
-        words.write_unaligned(1); // argc.
-        words.add(1).write_unaligned(name_addr); // argv[0].
-        words.add(2).write_unaligned(0); // argv NULL.
-        words.add(3).write_unaligned(0); // envp NULL.
-        for (i, value) in auxv.iter().enumerate() {
-            words.add(4 + i).write_unaligned(*value);
+        let mut at = 0usize;
+        words.add(at).write_unaligned(argv.len() as u64); // argc.
+        at += 1;
+        for addr in &arg_addrs[..argv.len()] {
+            words.add(at).write_unaligned(*addr);
+            at += 1;
+        }
+        words.add(at).write_unaligned(0); // argv NULL.
+        at += 1;
+        for addr in &env_addrs[..envp.len()] {
+            words.add(at).write_unaligned(*addr);
+            at += 1;
+        }
+        words.add(at).write_unaligned(0); // envp NULL.
+        at += 1;
+        for value in auxv.iter() {
+            words.add(at).write_unaligned(*value);
+            at += 1;
         }
 
         Ok(LoadedElf {
@@ -6870,18 +7000,41 @@ extern "sysv64" fn ferrum_syscall_dispatch(
 
 /// Run a loaded program in ring 3 and report how it ended:
 /// 1 = exit (code in ferrum_user_exit_code), 2 = page fault,
-/// 3 = general protection fault.
+/// 3 = general protection fault, 4 = process syscall event
+/// (unit-023, context in ferrum_saved_context).
 ///
 /// # Safety
 /// `loaded` must come from `load_elf`, interrupts off, and the
 /// GDT/TSS/syscall setup from `setup_ring3` must be in place.
 unsafe fn run_user_program(loaded: &LoadedElf) -> u64 {
-    // SAFETY: the caller guarantees a loaded image and ring-3
-    // setup. The user PML4 identity-maps the kernel supervisor-
-    // only, so kernel code, stack and IDT keep working across the
-    // CR3 switch; the launching context is saved for the abort
-    // path, and CR3 is restored before returning.
+    // A fresh process starts with a clean register file, as on
+    // Linux; only RIP, RSP and RFLAGS (IF set) are set.
+    let mut context = UserContext::empty();
+    context.rip = loaded.entry;
+    context.rsp = loaded.stack_pointer;
+    context.rflags = 0x202;
+    // SAFETY: the caller guarantees a loaded image and ring-3 setup.
+    unsafe { run_user_context(&context) }
+}
+
+/// Enter ring 3 with a full saved context: a fresh program, a
+/// fork child resuming at the fork return point, or a parent
+/// resuming from a blocking wait (unit-023). RFLAGS is sanitised
+/// the way Linux sanitises it on return to user mode: IF set,
+/// IOPL and NT clear, reserved bit set.
+///
+/// # Safety
+/// The context must name a mapped user RIP/RSP in the current
+/// user address space, interrupts off, ring-3 setup in place.
+unsafe fn run_user_context(context: &UserContext) -> u64 {
+    // SAFETY: the caller guarantees a valid user context and
+    // ring-3 setup. The user PML4 identity-maps the kernel
+    // supervisor-only, so kernel code, stack and IDT keep working
+    // across the CR3 switch; the launching context is saved for
+    // the abort path, and CR3 is restored before returning.
     unsafe {
+        let mut context = *context;
+        context.rflags = (context.rflags & 0xCD5) | 0x202;
         (core::ptr::addr_of!(ferrum_user_result_kind) as *mut u64)
             .write_volatile(0);
         (core::ptr::addr_of!(ferrum_user_exit_code) as *mut u64)
@@ -6902,33 +7055,35 @@ unsafe fn run_user_program(loaded: &LoadedElf) -> u64 {
             "mov qword ptr [rip + ferrum_user_kernel_rsp], rsp",
             "lea rax, [rip + 2f]",
             "mov qword ptr [rip + ferrum_user_return_rip], rax",
-            // iret frame: SS, RSP, RFLAGS (IF set), CS, RIP.
+            // User segment registers first, while rcx is scratch.
+            "mov cx, {user_ss}",
+            "mov ds, cx",
+            "mov es, cx",
+            "mov fs, cx",
+            // iret frame: SS, RSP, RFLAGS, CS, RIP, read from the
+            // context (UserContext layout, pointer in rdi).
             "push {user_ss}",
-            "push {user_rsp}",
-            "push 0x202",
+            "push qword ptr [rdi + 8]",
+            "push qword ptr [rdi + 16]",
             "push {user_cs}",
-            "push {entry}",
-            // User segment registers and a clean register file,
-            // as Linux gives a fresh process.
-            "mov ax, 0x23",
-            "mov ds, ax",
-            "mov es, ax",
-            "mov fs, ax",
-            "xor eax, eax",
-            "xor ebx, ebx",
-            "xor ecx, ecx",
-            "xor edx, edx",
-            "xor esi, esi",
-            "xor edi, edi",
-            "xor ebp, ebp",
-            "xor r8d, r8d",
-            "xor r9d, r9d",
-            "xor r10d, r10d",
-            "xor r11d, r11d",
-            "xor r12d, r12d",
-            "xor r13d, r13d",
-            "xor r14d, r14d",
-            "xor r15d, r15d",
+            "push qword ptr [rdi + 0]",
+            // Restore the general-purpose registers; rax and rdi
+            // last, since rdi holds the context pointer.
+            "mov rbx, qword ptr [rdi + 32]",
+            "mov rcx, qword ptr [rdi + 40]",
+            "mov rdx, qword ptr [rdi + 48]",
+            "mov rsi, qword ptr [rdi + 56]",
+            "mov rbp, qword ptr [rdi + 72]",
+            "mov r8, qword ptr [rdi + 80]",
+            "mov r9, qword ptr [rdi + 88]",
+            "mov r10, qword ptr [rdi + 96]",
+            "mov r11, qword ptr [rdi + 104]",
+            "mov r12, qword ptr [rdi + 112]",
+            "mov r13, qword ptr [rdi + 120]",
+            "mov r14, qword ptr [rdi + 128]",
+            "mov r15, qword ptr [rdi + 136]",
+            "mov rax, qword ptr [rdi + 24]",
+            "mov rdi, qword ptr [rdi + 64]",
             "iretq",
             // The abort path lands here with rax = result kind
             // and rsp restored to the pushes above.
@@ -6939,15 +7094,13 @@ unsafe fn run_user_program(loaded: &LoadedElf) -> u64 {
             "pop r12",
             "pop rbp",
             "pop rbx",
-            user_ss = in(reg) u64::from(USER_DATA_SELECTOR),
-            user_rsp = in(reg) loaded.stack_pointer,
-            user_cs = in(reg) u64::from(USER_CODE_SELECTOR),
-            entry = in(reg) loaded.entry,
+            inout("rdi") &context => _,
+            user_ss = const USER_DATA_SELECTOR,
+            user_cs = const USER_CODE_SELECTOR,
             out("rax") kind,
             out("rcx") _,
             out("rdx") _,
             out("rsi") _,
-            out("rdi") _,
             out("r8") _,
             out("r9") _,
             out("r10") _,
@@ -7274,6 +7427,975 @@ fn elf_ring3_check() -> bool {
     }
 }
 
+/// The parent program's machine code (unit-023). Source assembled
+/// and verified on the host; it runs at 0x401000 with the counter
+/// at 0x402040: getpid must be 1; increment the counter to 42 and
+/// fork - the child (pid 2, ppid 1) sees 42, increments its copy
+/// to 43 and execve's /bin/child with argv {"child", "arg1"} and
+/// envp {"FERRUM=1"}; the parent wait4's exit status 42<<8, its
+/// counter still 42, then checks -ECHILD, failed execve of a
+/// missing program (-ENOENT), a non-ELF (-ENOEXEC) and a kernel
+/// pointer (-EFAULT) all returning to the intact caller; forks a
+/// child that writes its RX text and wait4's signal status
+/// SIGSEGV for pid 3; forks a child that exits 5 and checks
+/// WNOHANG returning 0, a bad status pointer returning -EFAULT
+/// without reaping, and the blocking wait reaping pid 4 with a
+/// zeroed rusage. Each mismatch exits with its own code
+/// (91-114), so a failure names the broken check.
+const PARENT_CODE: &[u8] = &[
+    0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00, 0x48, 0x89, 0xe3, 0x48, 0x8d, 0x05, 0x03,
+    0x04, 0x00, 0x00, 0x48, 0x89, 0x83, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x05, 0xfb,
+    0x03, 0x00, 0x00, 0x48, 0x89, 0x83, 0xb8, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x83, 0xc0,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x05, 0xe7, 0x03, 0x00, 0x00,
+    0x48, 0x89, 0x83, 0xd0, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x83, 0xd8, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0x01, 0x0f, 0x85, 0xdf, 0x02, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x25, 0x40, 0x20, 0x40,
+    0x00, 0x29, 0x0f, 0x85, 0xda, 0x02, 0x00, 0x00, 0x48, 0xff, 0x04, 0x25, 0x40, 0x20,
+    0x40, 0x00, 0x49, 0xc7, 0xc4, 0x01, 0x00, 0x00, 0x00, 0xb8, 0x39, 0x00, 0x00, 0x00,
+    0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x84, 0x2c, 0x02, 0x00, 0x00, 0x48, 0x83,
+    0xf8, 0x02, 0x0f, 0x85, 0xd5, 0x02, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x25, 0x40, 0x20,
+    0x40, 0x00, 0x2a, 0x0f, 0x85, 0xcd, 0x02, 0x00, 0x00, 0x48, 0xc7, 0xc7, 0xff, 0xff,
+    0xff, 0xff, 0x48, 0x8d, 0x33, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0xb8, 0x3d, 0x00, 0x00,
+    0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x02, 0x0f, 0x85, 0xb4, 0x02, 0x00, 0x00, 0x81,
+    0x3b, 0x00, 0x2a, 0x00, 0x00, 0x0f, 0x85, 0xaf, 0x02, 0x00, 0x00, 0x48, 0x83, 0x3c,
+    0x25, 0x40, 0x20, 0x40, 0x00, 0x2a, 0x0f, 0x85, 0xa7, 0x02, 0x00, 0x00, 0x48, 0x8d,
+    0x35, 0x43, 0x03, 0x00, 0x00, 0xba, 0x26, 0x00, 0x00, 0x00, 0xe8, 0x3e, 0x02, 0x00,
+    0x00, 0x48, 0xc7, 0xc7, 0xff, 0xff, 0xff, 0xff, 0x48, 0x8d, 0x33, 0x31, 0xd2, 0x45,
+    0x31, 0xd2, 0xb8, 0x3d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf6, 0x0f,
+    0x85, 0x7d, 0x02, 0x00, 0x00, 0x48, 0x8d, 0x3d, 0xe5, 0x02, 0x00, 0x00, 0x48, 0x8d,
+    0xb3, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x93, 0xd0, 0x00, 0x00, 0x00, 0xb8, 0x3b,
+    0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfe, 0x0f, 0x85, 0x5e, 0x02, 0x00,
+    0x00, 0x48, 0x8d, 0x3d, 0xcc, 0x02, 0x00, 0x00, 0x48, 0x8d, 0xb3, 0xb0, 0x00, 0x00,
+    0x00, 0x48, 0x8d, 0x93, 0xd0, 0x00, 0x00, 0x00, 0xb8, 0x3b, 0x00, 0x00, 0x00, 0x0f,
+    0x05, 0x48, 0x83, 0xf8, 0xf8, 0x0f, 0x85, 0x3f, 0x02, 0x00, 0x00, 0x48, 0xc7, 0xc7,
+    0x00, 0x10, 0x00, 0x00, 0x48, 0x8d, 0xb3, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x93,
+    0xd0, 0x00, 0x00, 0x00, 0xb8, 0x3b, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0xf2, 0x0f, 0x85, 0x20, 0x02, 0x00, 0x00, 0x48, 0x8d, 0x35, 0xc6, 0x02, 0x00, 0x00,
+    0xba, 0x2d, 0x00, 0x00, 0x00, 0xe8, 0x9b, 0x01, 0x00, 0x00, 0x49, 0xc7, 0xc4, 0x02,
+    0x00, 0x00, 0x00, 0xb8, 0x39, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00,
+    0x0f, 0x84, 0x67, 0x01, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x03, 0x0f, 0x85, 0xf4, 0x01,
+    0x00, 0x00, 0x48, 0xc7, 0xc7, 0x03, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x33, 0x31, 0xd2,
+    0x45, 0x31, 0xd2, 0xb8, 0x3d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x03,
+    0x0f, 0x85, 0xdb, 0x01, 0x00, 0x00, 0x83, 0x3b, 0x0b, 0x0f, 0x85, 0xd9, 0x01, 0x00,
+    0x00, 0x48, 0x8d, 0x35, 0x97, 0x02, 0x00, 0x00, 0xba, 0x28, 0x00, 0x00, 0x00, 0xe8,
+    0x3f, 0x01, 0x00, 0x00, 0x49, 0xc7, 0xc4, 0x03, 0x00, 0x00, 0x00, 0xb8, 0x39, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x84, 0x1d, 0x01, 0x00, 0x00,
+    0x48, 0x83, 0xf8, 0x04, 0x0f, 0x85, 0xad, 0x01, 0x00, 0x00, 0x48, 0xc7, 0xc7, 0xff,
+    0xff, 0xff, 0xff, 0x48, 0x8d, 0x33, 0xba, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xd2,
+    0xb8, 0x3d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0x91,
+    0x01, 0x00, 0x00, 0x48, 0xc7, 0xc7, 0xff, 0xff, 0xff, 0xff, 0x48, 0xc7, 0xc6, 0x00,
+    0x10, 0x00, 0x00, 0xba, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xd2, 0xb8, 0x3d, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf2, 0x0f, 0x85, 0x86, 0x01, 0x00, 0x00,
+    0x48, 0xc7, 0x43, 0x10, 0xff, 0xff, 0xff, 0xff, 0x48, 0xc7, 0xc7, 0xff, 0xff, 0xff,
+    0xff, 0x48, 0x8d, 0x33, 0x31, 0xd2, 0x4c, 0x8d, 0x53, 0x10, 0xb8, 0x3d, 0x00, 0x00,
+    0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x04, 0x0f, 0x85, 0x48, 0x01, 0x00, 0x00, 0x81,
+    0x3b, 0x00, 0x05, 0x00, 0x00, 0x0f, 0x85, 0x43, 0x01, 0x00, 0x00, 0x48, 0x83, 0x7b,
+    0x10, 0x00, 0x0f, 0x85, 0x3f, 0x01, 0x00, 0x00, 0x48, 0x8d, 0x35, 0x02, 0x02, 0x00,
+    0x00, 0xba, 0x28, 0x00, 0x00, 0x00, 0xe8, 0x82, 0x00, 0x00, 0x00, 0x31, 0xff, 0xb8,
+    0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f,
+    0x05, 0x48, 0x83, 0xf8, 0x02, 0x0f, 0x85, 0x87, 0x00, 0x00, 0x00, 0xb8, 0x6e, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x01, 0x0f, 0x85, 0x80, 0x00, 0x00, 0x00,
+    0x48, 0x83, 0x3c, 0x25, 0x40, 0x20, 0x40, 0x00, 0x2a, 0x75, 0x7f, 0x48, 0xff, 0x04,
+    0x25, 0x40, 0x20, 0x40, 0x00, 0x48, 0x8d, 0x3d, 0xfe, 0x00, 0x00, 0x00, 0x48, 0x8d,
+    0xb3, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x93, 0xd0, 0x00, 0x00, 0x00, 0xb8, 0x3b,
+    0x00, 0x00, 0x00, 0x0f, 0x05, 0xbf, 0x60, 0x00, 0x00, 0x00, 0xe9, 0xd6, 0x00, 0x00,
+    0x00, 0xc6, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, 0x90, 0xbf, 0x37, 0x00, 0x00, 0x00,
+    0xe9, 0xc4, 0x00, 0x00, 0x00, 0xbf, 0x05, 0x00, 0x00, 0x00, 0xe9, 0xba, 0x00, 0x00,
+    0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3,
+    0xbf, 0x5b, 0x00, 0x00, 0x00, 0xe9, 0xa3, 0x00, 0x00, 0x00, 0xbf, 0x5c, 0x00, 0x00,
+    0x00, 0xe9, 0x99, 0x00, 0x00, 0x00, 0xbf, 0x5d, 0x00, 0x00, 0x00, 0xe9, 0x8f, 0x00,
+    0x00, 0x00, 0xbf, 0x5e, 0x00, 0x00, 0x00, 0xe9, 0x85, 0x00, 0x00, 0x00, 0xbf, 0x5f,
+    0x00, 0x00, 0x00, 0xeb, 0x7e, 0xbf, 0x61, 0x00, 0x00, 0x00, 0xeb, 0x77, 0xbf, 0x62,
+    0x00, 0x00, 0x00, 0xeb, 0x70, 0xbf, 0x63, 0x00, 0x00, 0x00, 0xeb, 0x69, 0xbf, 0x64,
+    0x00, 0x00, 0x00, 0xeb, 0x62, 0xbf, 0x65, 0x00, 0x00, 0x00, 0xeb, 0x5b, 0xbf, 0x66,
+    0x00, 0x00, 0x00, 0xeb, 0x54, 0xbf, 0x67, 0x00, 0x00, 0x00, 0xeb, 0x4d, 0xbf, 0x68,
+    0x00, 0x00, 0x00, 0xeb, 0x46, 0xbf, 0x69, 0x00, 0x00, 0x00, 0xeb, 0x3f, 0xbf, 0x6a,
+    0x00, 0x00, 0x00, 0xeb, 0x38, 0xbf, 0x6b, 0x00, 0x00, 0x00, 0xeb, 0x31, 0xbf, 0x6c,
+    0x00, 0x00, 0x00, 0xeb, 0x2a, 0xbf, 0x6d, 0x00, 0x00, 0x00, 0xeb, 0x23, 0xbf, 0x6e,
+    0x00, 0x00, 0x00, 0xeb, 0x1c, 0xbf, 0x6f, 0x00, 0x00, 0x00, 0xeb, 0x15, 0xbf, 0x70,
+    0x00, 0x00, 0x00, 0xeb, 0x0e, 0xbf, 0x71, 0x00, 0x00, 0x00, 0xeb, 0x07, 0xbf, 0x72,
+    0x00, 0x00, 0x00, 0xeb, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b,
+    0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x63, 0x68, 0x69, 0x6c, 0x64, 0x00, 0x2f, 0x62, 0x69,
+    0x6e, 0x2f, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6e, 0x67, 0x00, 0x2f, 0x62, 0x69, 0x6e,
+    0x2f, 0x62, 0x61, 0x64, 0x65, 0x6c, 0x66, 0x00, 0x63, 0x68, 0x69, 0x6c, 0x64, 0x00,
+    0x61, 0x72, 0x67, 0x31, 0x00, 0x46, 0x45, 0x52, 0x52, 0x55, 0x4d, 0x3d, 0x31, 0x00,
+    0x46, 0x65, 0x72, 0x72, 0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x66, 0x6f, 0x72, 0x6b,
+    0x20, 0x65, 0x78, 0x65, 0x63, 0x76, 0x65, 0x20, 0x77, 0x61, 0x69, 0x74, 0x20, 0x65,
+    0x78, 0x69, 0x74, 0x20, 0x34, 0x32, 0x20, 0x4f, 0x4b, 0x0a, 0x46, 0x65, 0x72, 0x72,
+    0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x65, 0x78, 0x65, 0x63, 0x76, 0x65, 0x20, 0x66,
+    0x61, 0x69, 0x6c, 0x75, 0x72, 0x65, 0x20, 0x70, 0x72, 0x65, 0x73, 0x65, 0x72, 0x76,
+    0x65, 0x73, 0x20, 0x63, 0x61, 0x6c, 0x6c, 0x65, 0x72, 0x20, 0x4f, 0x4b, 0x0a, 0x46,
+    0x65, 0x72, 0x72, 0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x77, 0x61, 0x69, 0x74, 0x20,
+    0x73, 0x69, 0x67, 0x6e, 0x61, 0x6c, 0x20, 0x73, 0x74, 0x61, 0x74, 0x75, 0x73, 0x20,
+    0x53, 0x49, 0x47, 0x53, 0x45, 0x47, 0x56, 0x20, 0x4f, 0x4b, 0x0a, 0x46, 0x65, 0x72,
+    0x72, 0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x77, 0x61, 0x69, 0x74, 0x20, 0x57, 0x4e,
+    0x4f, 0x48, 0x41, 0x4e, 0x47, 0x20, 0x45, 0x43, 0x48, 0x49, 0x4c, 0x44, 0x20, 0x72,
+    0x75, 0x73, 0x61, 0x67, 0x65, 0x20, 0x4f, 0x4b, 0x0a,
+];
+
+/// The /bin/child program's machine code (unit-023), the execve
+/// target: argc 2, argv {"child", "arg1"}, envp {"FERRUM=1"},
+/// pid still 2 and ppid 1 across execve, the fresh image's
+/// counter back at 41; writes its hello and exits 42. Mismatches
+/// exit 80-89.
+const CHILD_CODE: &[u8] = &[
+    0x48, 0x83, 0x3c, 0x24, 0x02, 0x0f, 0x85, 0xf2, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x44,
+    0x24, 0x08, 0x80, 0x38, 0x63, 0x0f, 0x85, 0xeb, 0x00, 0x00, 0x00, 0x80, 0x78, 0x01,
+    0x68, 0x0f, 0x85, 0xe1, 0x00, 0x00, 0x00, 0x80, 0x78, 0x02, 0x69, 0x0f, 0x85, 0xd7,
+    0x00, 0x00, 0x00, 0x80, 0x78, 0x03, 0x6c, 0x0f, 0x85, 0xcd, 0x00, 0x00, 0x00, 0x80,
+    0x78, 0x04, 0x64, 0x0f, 0x85, 0xc3, 0x00, 0x00, 0x00, 0x80, 0x78, 0x05, 0x00, 0x0f,
+    0x85, 0xb9, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x44, 0x24, 0x10, 0x80, 0x38, 0x61, 0x0f,
+    0x85, 0xb2, 0x00, 0x00, 0x00, 0x80, 0x78, 0x01, 0x72, 0x0f, 0x85, 0xa8, 0x00, 0x00,
+    0x00, 0x80, 0x78, 0x02, 0x67, 0x0f, 0x85, 0x9e, 0x00, 0x00, 0x00, 0x80, 0x78, 0x03,
+    0x31, 0x0f, 0x85, 0x94, 0x00, 0x00, 0x00, 0x80, 0x78, 0x04, 0x00, 0x0f, 0x85, 0x8a,
+    0x00, 0x00, 0x00, 0x48, 0x83, 0x7c, 0x24, 0x18, 0x00, 0x0f, 0x85, 0xaf, 0x00, 0x00,
+    0x00, 0x48, 0x8b, 0x44, 0x24, 0x20, 0x80, 0x38, 0x46, 0x75, 0x7b, 0x80, 0x78, 0x06,
+    0x3d, 0x75, 0x75, 0x80, 0x78, 0x07, 0x31, 0x75, 0x6f, 0x80, 0x78, 0x08, 0x00, 0x75,
+    0x69, 0x48, 0x83, 0x7c, 0x24, 0x28, 0x00, 0x75, 0x68, 0xb8, 0x27, 0x00, 0x00, 0x00,
+    0x0f, 0x05, 0x48, 0x83, 0xf8, 0x02, 0x75, 0x62, 0xb8, 0x6e, 0x00, 0x00, 0x00, 0x0f,
+    0x05, 0x48, 0x83, 0xf8, 0x01, 0x75, 0x5c, 0x48, 0x83, 0x3c, 0x25, 0x40, 0x20, 0x40,
+    0x00, 0x29, 0x75, 0x58, 0x48, 0x8d, 0x35, 0x6f, 0x00, 0x00, 0x00, 0xba, 0x18, 0x00,
+    0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    0x48, 0x3d, 0x18, 0x00, 0x00, 0x00, 0x75, 0x3f, 0xbf, 0x2a, 0x00, 0x00, 0x00, 0xeb,
+    0x46, 0xbf, 0x50, 0x00, 0x00, 0x00, 0xeb, 0x3f, 0xbf, 0x51, 0x00, 0x00, 0x00, 0xeb,
+    0x38, 0xbf, 0x52, 0x00, 0x00, 0x00, 0xeb, 0x31, 0xbf, 0x53, 0x00, 0x00, 0x00, 0xeb,
+    0x2a, 0xbf, 0x54, 0x00, 0x00, 0x00, 0xeb, 0x23, 0xbf, 0x55, 0x00, 0x00, 0x00, 0xeb,
+    0x1c, 0xbf, 0x56, 0x00, 0x00, 0x00, 0xeb, 0x15, 0xbf, 0x57, 0x00, 0x00, 0x00, 0xeb,
+    0x0e, 0xbf, 0x58, 0x00, 0x00, 0x00, 0xeb, 0x07, 0xbf, 0x59, 0x00, 0x00, 0x00, 0xeb,
+    0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b, 0x48, 0x65, 0x6c, 0x6c,
+    0x6f, 0x20, 0x66, 0x72, 0x6f, 0x6d, 0x20, 0x65, 0x78, 0x65, 0x63, 0x76, 0x65, 0x20,
+    0x63, 0x68, 0x69, 0x6c, 0x64, 0x0a,
+];
+
+/// Unit-023: fork, execve and wait process model.
+///
+/// FerrumOS now has real processes, the way Linux does: a process
+/// table with pid, parent pid and process group; fork duplicates
+/// the caller's address space (every user page is copied, so the
+/// child's writes never reach the parent), descriptor table and
+/// current directory, and both sides resume at the fork return
+/// point, the parent with the child's pid and the child with 0;
+/// execve replaces the caller's image with a new ELF program,
+/// keeping pid, descriptors and directory, and only returns when
+/// it fails (-ENOENT, -ENOEXEC, -EFAULT), with the caller's image
+/// intact; a process that exits or is killed by a fault becomes
+/// a zombie holding its Linux wait status (exit code shifted, or
+/// the signal number) until its parent reaps it with wait4,
+/// which supports a specific pid, any child, process-group waits,
+/// WNOHANG, -ECHILD when there is nothing to wait for, and a
+/// zeroed rusage. Orphaned children are reparented to pid 1.
+///
+/// Scheduling is cooperative and deterministic: the parent
+/// continues after fork, and a blocking wait switches to the
+/// child. That is a legal Linux schedule (Linux guarantees no
+/// order), and it keeps every run reproducible. Programs for
+/// execve come from an embedded registry (/bin/parent,
+/// /bin/child, /bin/hello, /bin/badelf), the initramfs-style
+/// images of unit-022; loading an ELF from the disk filesystem
+/// is a later unit. The program break arena is still shared
+/// until the mmap unit gives each process its own mappings.
+const MAX_PROCS: usize = 8;
+const MAX_PROC_PAGES: usize = 8;
+const SIGSEGV: i32 = 11;
+const WNOHANG: u64 = 1;
+const WUNTRACED: u64 = 2;
+
+/// A saved ring-3 context. The layout is a contract with the
+/// syscall entry stub, which fills ferrum_saved_context at these
+/// offsets, and with run_user_context, which reads them back.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UserContext {
+    rip: u64,
+    rsp: u64,
+    rflags: u64,
+    rax: u64,
+    rbx: u64,
+    rcx: u64,
+    rdx: u64,
+    rsi: u64,
+    rdi: u64,
+    rbp: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+}
+
+impl UserContext {
+    const fn empty() -> Self {
+        UserContext {
+            rip: 0,
+            rsp: 0,
+            rflags: 0,
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            rbp: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcState {
+    Unused,
+    Runnable,
+    Waiting,
+    Zombie,
+}
+
+/// One user page of a process snapshot: where it maps and the
+/// leaf permission bits (writable, NX) it maps with.
+#[derive(Clone, Copy)]
+struct ProcPage {
+    va: u64,
+    flags: u64,
+}
+
+/// One process. The address space itself lives in PROC_FRAMES;
+/// this holds the page list, the saved context, the descriptor
+/// table and directory fork duplicates, and the pending wait.
+#[derive(Clone, Copy)]
+struct Process {
+    state: ProcState,
+    pid: u64,
+    ppid: u64,
+    pgid: u64,
+    status: i32,
+    context: UserContext,
+    page_count: usize,
+    pages: [ProcPage; MAX_PROC_PAGES],
+    fds: [i32; SYS_MAX_FDS],
+    cwd: [u8; SYS_PATH_MAX],
+    cwd_len: usize,
+    wait_pid: i64,
+    wait_status: u64,
+    wait_options: u64,
+    wait_rusage: u64,
+    pending_wait: bool,
+}
+
+impl Process {
+    const fn empty() -> Self {
+        Process {
+            state: ProcState::Unused,
+            pid: 0,
+            ppid: 0,
+            pgid: 0,
+            status: 0,
+            context: UserContext::empty(),
+            page_count: 0,
+            pages: [ProcPage { va: 0, flags: 0 }; MAX_PROC_PAGES],
+            fds: [-1; SYS_MAX_FDS],
+            cwd: [0; SYS_PATH_MAX],
+            cwd_len: 1,
+            wait_pid: -1,
+            wait_status: 0,
+            wait_options: 0,
+            wait_rusage: 0,
+            pending_wait: false,
+        }
+    }
+}
+
+static mut PROCESSES: [Process; MAX_PROCS] = [Process::empty(); MAX_PROCS];
+static mut PROC_FRAMES: [[TestFrame; MAX_PROC_PAGES]; MAX_PROCS] =
+    [const { [const { TestFrame([0; 4096]) }; MAX_PROC_PAGES] }; MAX_PROCS];
+static mut NEXT_PID: u64 = 2;
+
+/// Snapshot the live user address space, descriptor table and
+/// current directory into process `idx`. Every user leaf in the
+/// page tables is copied, so later writes by another process
+/// cannot reach this snapshot.
+///
+/// # Safety
+/// Interrupts off, no user program running, and the user page
+/// tables must hold `idx`'s address space.
+unsafe fn capture_process(idx: usize) -> bool {
+    fn walk(table: *const u64, level: u32, base: u64, idx: usize, count: &mut usize) -> bool {
+        // SAFETY: the tables walked are FerrumOS statics or loader
+        // pool tables, identity-mapped; entries are read volatile
+        // and only followed when present and not a huge leaf.
+        unsafe {
+            for i in 0..512u64 {
+                let entry = table.add(i as usize).read_volatile();
+                if entry & PAGE_PRESENT == 0 {
+                    continue;
+                }
+                let va = base | (i << (12 + 9 * (level - 1)));
+                if level == 1 {
+                    if entry & PAGE_USER == 0 {
+                        continue;
+                    }
+                    if *count >= MAX_PROC_PAGES {
+                        return false;
+                    }
+                    let frame = (entry & 0x000F_FFFF_FFFF_F000) as *const u8;
+                    let dest = core::ptr::addr_of_mut!(PROC_FRAMES[idx][*count].0)
+                        as *mut u8;
+                    core::ptr::copy_nonoverlapping(frame, dest, 4096);
+                    let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                    proc.pages[*count] = ProcPage {
+                        va,
+                        flags: entry & (PAGE_WRITABLE | PAGE_NX),
+                    };
+                    *count += 1;
+                } else if entry & PAGE_HUGE == 0 {
+                    let next = (entry & 0x000F_FFFF_FFFF_F000) as *const u64;
+                    if !walk(next, level - 1, va, idx, count) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+    // SAFETY: the caller guarantees the live tables are idx's.
+    unsafe {
+        let mut count = 0usize;
+        let pml4 = core::ptr::addr_of!(USER_PML4.entries) as *const u64;
+        if !walk(pml4, 4, 0, idx, &mut count) {
+            return false;
+        }
+        let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+        proc.page_count = count;
+        let state = &*core::ptr::addr_of!(SYSCALL_STATE);
+        proc.fds = state.fds;
+        proc.cwd = state.cwd;
+        proc.cwd_len = state.cwd_len;
+        true
+    }
+}
+
+/// Rebuild process `idx`'s address space from its snapshot and
+/// install its descriptor table, directory and identity.
+///
+/// # Safety
+/// Interrupts off and no user program running.
+unsafe fn restore_process(idx: usize) -> bool {
+    // SAFETY: the caller guarantees interrupts off; frames and
+    // tables come from the loader pools, snapshot bytes from
+    // PROC_FRAMES, both FerrumOS statics.
+    unsafe {
+        reset_user_address_space();
+        let proc = *core::ptr::addr_of!(PROCESSES[idx]);
+        for page in 0..proc.page_count {
+            let Some(frame) = alloc_user_frame() else {
+                return false;
+            };
+            let src = core::ptr::addr_of!(PROC_FRAMES[idx][page].0) as *const u8;
+            core::ptr::copy_nonoverlapping(src, frame, 4096);
+            if map_user_page(proc.pages[page].va, frame as u64, proc.pages[page].flags)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        let state = &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+        state.fds = proc.fds;
+        state.cwd = proc.cwd;
+        state.cwd_len = proc.cwd_len;
+        core::ptr::addr_of_mut!(CURRENT_PID).write_volatile(proc.pid);
+        core::ptr::addr_of_mut!(CURRENT_PPID).write_volatile(proc.ppid);
+        true
+    }
+}
+
+/// Copy bytes out of the live user address space through its
+/// page tables. The scheduler runs on kernel tables, so a user
+/// virtual address must be translated, never dereferenced.
+fn read_user_bytes(va: u64, out: &mut [u8]) -> bool {
+    for (i, byte) in out.iter_mut().enumerate() {
+        let at = va + i as u64;
+        let Some(leaf) = user_leaf(at) else {
+            return false;
+        };
+        if leaf & PAGE_USER == 0 {
+            return false;
+        }
+        let frame = (leaf & 0x000F_FFFF_FFFF_F000) as *const u8;
+        // SAFETY: the leaf names a loader-owned frame,
+        // identity-mapped, and the offset is inside it.
+        *byte = unsafe { frame.add((at & 0xFFF) as usize).read() };
+    }
+    true
+}
+
+/// Copy bytes into the live user address space, writable pages
+/// only, through its page tables.
+fn write_user_bytes(va: u64, bytes: &[u8]) -> bool {
+    for (i, byte) in bytes.iter().enumerate() {
+        let at = va + i as u64;
+        let Some(leaf) = user_leaf(at) else {
+            return false;
+        };
+        if leaf & PAGE_USER == 0 || leaf & PAGE_WRITABLE == 0 {
+            return false;
+        }
+        let frame = (leaf & 0x000F_FFFF_FFFF_F000) as *mut u8;
+        // SAFETY: the leaf names a writable loader-owned frame,
+        // identity-mapped, and the offset is inside it.
+        unsafe { frame.add((at & 0xFFF) as usize).write(*byte) };
+    }
+    true
+}
+
+/// Copy a NUL-terminated string out of user memory.
+fn read_user_cstr(va: u64, out: &mut [u8]) -> Result<usize, i64> {
+    if va == 0 {
+        return Err(-EFAULT);
+    }
+    let mut len = 0;
+    loop {
+        let mut byte = [0u8; 1];
+        if !read_user_bytes(va + len as u64, &mut byte) {
+            return Err(-EFAULT);
+        }
+        if byte[0] == 0 {
+            return Ok(len);
+        }
+        if len >= out.len() {
+            return Err(-ENAMETOOLONG);
+        }
+        out[len] = byte[0];
+        len += 1;
+    }
+}
+
+/// Copy an execve argv/envp array (NULL-terminated pointers to
+/// strings) out of user memory. A NULL array is an empty list,
+/// as on Linux. At most eight strings of 63 bytes: more is
+/// -E2BIG, a bad pointer is -EFAULT.
+fn copy_string_array(
+    array: u64,
+    storage: &mut [[u8; 64]; 8],
+    lens: &mut [usize; 8],
+) -> Result<usize, i64> {
+    if array == 0 {
+        return Ok(0);
+    }
+    let mut count = 0;
+    loop {
+        let Some(ptr) = read_user_u64(array + (count as u64) * 8) else {
+            return Err(-EFAULT);
+        };
+        if ptr == 0 {
+            return Ok(count);
+        }
+        if count >= 8 {
+            return Err(-E2BIG);
+        }
+        lens[count] = read_user_cstr(ptr, &mut storage[count][..63])
+            .map_err(|err| if err == -ENAMETOOLONG { -E2BIG } else { err })?;
+        count += 1;
+    }
+}
+
+/// True when `child` is one the wait in `waiter` asks for:
+/// pid > 0 that child, -1 any child, 0 the waiter's process
+/// group, < -1 that process group, exactly as wait4 defines.
+fn wait_matches(waiter: &Process, child: &Process) -> bool {
+    if child.state == ProcState::Unused || child.ppid != waiter.pid {
+        return false;
+    }
+    match waiter.wait_pid {
+        -1 => true,
+        0 => child.pgid == waiter.pgid,
+        pid if pid > 0 => child.pid == pid as u64,
+        pid => child.pgid == (-pid) as u64,
+    }
+}
+
+/// Try to complete process `idx`'s wait now. Returns the wait4
+/// result when it completes (a reaped pid, -ECHILD, -EFAULT) or
+/// None when it would block. The waiter's address space must be
+/// the live one, so the status and rusage land in its memory.
+///
+/// # Safety
+/// Interrupts off, no user program running, `idx` restored.
+unsafe fn try_reap(idx: usize) -> Option<i64> {
+    // SAFETY: the caller guarantees idx's address space is live;
+    // the process table is only touched here, single-threaded.
+    unsafe {
+        let waiter = *core::ptr::addr_of!(PROCESSES[idx]);
+        let mut any_child = false;
+        let mut zombie = None;
+        let mut i = 0;
+        while i < MAX_PROCS {
+            let child = *core::ptr::addr_of!(PROCESSES[i]);
+            if wait_matches(&waiter, &child) {
+                any_child = true;
+                if child.state == ProcState::Zombie && zombie.is_none() {
+                    zombie = Some(i);
+                }
+            }
+            i += 1;
+        }
+        if !any_child {
+            return Some(-ECHILD);
+        }
+        let child_idx = zombie?;
+        let child = *core::ptr::addr_of!(PROCESSES[child_idx]);
+        // Write the results before reaping: a bad status or
+        // rusage pointer is -EFAULT and the zombie stays, as on
+        // Linux the child is not reaped by a faulting wait.
+        if waiter.wait_status != 0
+            && !write_user_bytes(waiter.wait_status, &child.status.to_le_bytes())
+        {
+            return Some(-EFAULT);
+        }
+        if waiter.wait_rusage != 0
+            && !write_user_bytes(waiter.wait_rusage, &[0u8; 144])
+        {
+            return Some(-EFAULT);
+        }
+        let slot = &mut *core::ptr::addr_of_mut!(PROCESSES[child_idx]);
+        slot.state = ProcState::Unused;
+        slot.pid = 0;
+        slot.ppid = 0;
+        Some(child.pid as i64)
+    }
+}
+
+/// Close every descriptor of the process whose table is
+/// installed, the do_exit half of leaving a process.
+///
+/// # Safety
+/// Interrupts off and the exiting process's table installed.
+unsafe fn close_installed_fds() {
+    // SAFETY: single-threaded kernel; the descriptor table is
+    // the exiting process's, installed by restore_process.
+    unsafe {
+        let state = &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+        for fd in 0..SYS_MAX_FDS {
+            if state.fds[fd] != -1 {
+                state.close_fd(fd as u64);
+            }
+        }
+    }
+}
+
+/// Handle one fork/execve/wait4 event from process `idx`, whose
+/// address space is live and whose saved context the entry stub
+/// left in ferrum_saved_context. Returns false only on an
+/// internal inconsistency the scheduler cannot continue from.
+///
+/// # Safety
+/// Interrupts off, no user program running, `idx` restored.
+unsafe fn handle_process_event(idx: usize) -> bool {
+    // SAFETY: the caller guarantees idx's space is live; every
+    // table touched is a FerrumOS static, single-threaded.
+    unsafe {
+        let event = core::ptr::addr_of!(ferrum_proc_event).read_volatile();
+        let saved = core::ptr::addr_of!(ferrum_saved_context).read_volatile();
+        if !capture_process(idx) {
+            let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+            proc.context = saved;
+            proc.context.rax = (-EAGAIN) as u64;
+            proc.state = ProcState::Runnable;
+            return true;
+        }
+        match event {
+            SYS_FORK => {
+                let parent = *core::ptr::addr_of!(PROCESSES[idx]);
+                let child_idx = (0..MAX_PROCS).find(|&i| {
+                    (*core::ptr::addr_of!(PROCESSES[i])).state == ProcState::Unused
+                });
+                let Some(child_idx) = child_idx else {
+                    let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                    proc.context = saved;
+                    proc.context.rax = (-EAGAIN) as u64;
+                    proc.state = ProcState::Runnable;
+                    return true;
+                };
+                let child_pid = core::ptr::addr_of!(NEXT_PID).read_volatile();
+                core::ptr::addr_of_mut!(NEXT_PID).write_volatile(child_pid + 1);
+                // The child is a copy of the parent: same pages,
+                // descriptors, directory and context, new pid,
+                // and 0 where the parent sees the child's pid.
+                let mut child = parent;
+                child.state = ProcState::Runnable;
+                child.pid = child_pid;
+                child.ppid = parent.pid;
+                child.status = 0;
+                child.context = saved;
+                child.context.rax = 0;
+                child.pending_wait = false;
+                *core::ptr::addr_of_mut!(PROCESSES[child_idx]) = child;
+                for page in 0..parent.page_count {
+                    let src = core::ptr::addr_of!(PROC_FRAMES[idx][page].0)
+                        as *const u8;
+                    let dest = core::ptr::addr_of_mut!(PROC_FRAMES[child_idx][page].0)
+                        as *mut u8;
+                    core::ptr::copy_nonoverlapping(src, dest, 4096);
+                }
+                // Duplicated descriptors reference the same open
+                // file descriptions, so each takes a reference.
+                let state = &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+                for fd in child.fds {
+                    if fd >= 0 && (fd as usize) < SYS_MAX_FDS {
+                        state.descs[fd as usize].refs += 1;
+                    }
+                }
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.context.rax = child_pid;
+                proc.state = ProcState::Runnable;
+                true
+            }
+            SYS_EXECVE => {
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.state = ProcState::Runnable;
+                // Copy path, argv and envp out of the old image
+                // before anything replaces it. Every failure
+                // returns to the caller with its image intact:
+                // the snapshot captured above is what the
+                // scheduler restores before resuming it.
+                let mut path_raw = [0u8; 128];
+                let path_len = match read_user_cstr(saved.rdi, &mut path_raw) {
+                    Ok(len) => len,
+                    Err(err) => {
+                        proc.context.rax = err as u64;
+                        return true;
+                    }
+                };
+                let mut argv_storage = [[0u8; 64]; 8];
+                let mut argv_lens = [0usize; 8];
+                let argc = match copy_string_array(
+                    saved.rsi,
+                    &mut argv_storage,
+                    &mut argv_lens,
+                ) {
+                    Ok(count) => count,
+                    Err(err) => {
+                        proc.context.rax = err as u64;
+                        return true;
+                    }
+                };
+                let mut envp_storage = [[0u8; 64]; 8];
+                let mut envp_lens = [0usize; 8];
+                let envc = match copy_string_array(
+                    saved.rdx,
+                    &mut envp_storage,
+                    &mut envp_lens,
+                ) {
+                    Ok(count) => count,
+                    Err(err) => {
+                        proc.context.rax = err as u64;
+                        return true;
+                    }
+                };
+                let state = &*core::ptr::addr_of!(SYSCALL_STATE);
+                let mut path = [0u8; SYS_PATH_MAX];
+                let path_len = match resolve_path_bytes(
+                    state,
+                    &path_raw[..path_len],
+                    &mut path,
+                ) {
+                    Ok(len) => len,
+                    Err(err) => {
+                        proc.context.rax = err as u64;
+                        return true;
+                    }
+                };
+                let resolved = &path[..path_len];
+                let (code, corrupt): (Option<&[u8]>, bool) = match resolved {
+                    b"/bin/parent" => (Some(PARENT_CODE), false),
+                    b"/bin/child" => (Some(CHILD_CODE), false),
+                    b"/bin/hello" => (Some(HELLO_CODE), false),
+                    b"/bin/badelf" => (Some(HELLO_CODE), true),
+                    _ => (None, false),
+                };
+                let Some(code) = code else {
+                    // Not in the registry: a directory is -EACCES,
+                    // a regular file that is not a program is
+                    // -ENOEXEC, anything else is -ENOENT.
+                    proc.context.rax = match state.find(resolved) {
+                        Some(file) if state.files[file].is_dir => (-EACCES) as u64,
+                        Some(_) => (-ENOEXEC) as u64,
+                        None => (-ENOENT) as u64,
+                    };
+                    return true;
+                };
+                let mut image = alloc::vec![0u8; 0x3000];
+                build_elf_image(code, false, &mut image);
+                if corrupt {
+                    image[0] = 0;
+                }
+                let argv: [&[u8]; 8] = core::array::from_fn(|i| {
+                    &argv_storage[i][..argv_lens[i]]
+                });
+                let envp: [&[u8]; 8] = core::array::from_fn(|i| {
+                    &envp_storage[i][..envp_lens[i]]
+                });
+                match load_elf_args(&image, &argv[..argc], &envp[..envc]) {
+                    Ok(loaded) => {
+                        // Same pid, descriptors and directory; a
+                        // fresh image, stack and register file.
+                        if !capture_process(idx) {
+                            return false;
+                        }
+                        let proc =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        proc.context = UserContext::empty();
+                        proc.context.rip = loaded.entry;
+                        proc.context.rsp = loaded.stack_pointer;
+                        proc.context.rflags = 0x202;
+                        proc.state = ProcState::Runnable;
+                        proc.pending_wait = false;
+                        true
+                    }
+                    Err(err) => {
+                        let proc =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        proc.context.rax = err as u64;
+                        proc.state = ProcState::Runnable;
+                        true
+                    }
+                }
+            }
+            SYS_WAIT4 => {
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.wait_pid = saved.rdi as i64;
+                proc.wait_status = saved.rsi;
+                proc.wait_options = saved.rdx;
+                proc.wait_rusage = saved.r10;
+                if saved.rdx & !(WNOHANG | WUNTRACED) != 0 {
+                    proc.context.rax = (-EINVAL) as u64;
+                    proc.state = ProcState::Runnable;
+                    return true;
+                }
+                if (saved.rsi != 0 && !user_range_ok(saved.rsi, 4, true))
+                    || (saved.r10 != 0 && !user_range_ok(saved.r10, 144, true))
+                {
+                    proc.context.rax = (-EFAULT) as u64;
+                    proc.state = ProcState::Runnable;
+                    return true;
+                }
+                match try_reap(idx) {
+                    Some(result) => {
+                        let proc =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        proc.context.rax = result as u64;
+                        proc.state = ProcState::Runnable;
+                        proc.pending_wait = false;
+                    }
+                    None if saved.rdx & WNOHANG != 0 => {
+                        let proc =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        proc.context.rax = 0;
+                        proc.state = ProcState::Runnable;
+                        proc.pending_wait = false;
+                    }
+                    None => {
+                        let proc =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        proc.state = ProcState::Waiting;
+                        proc.pending_wait = true;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Run pid 1 (the parent program) and its descendants until pid
+/// 1 exits. Returns how pid 1 ended: the run_user_context kind
+/// and its Linux wait status.
+///
+/// # Safety
+/// Interrupts off and ring-3 setup in place (unit-022).
+unsafe fn process_scheduler() -> Option<(u64, i32)> {
+    // SAFETY: the caller guarantees ring-3 setup; the process
+    // table, frames and syscall state are FerrumOS statics and
+    // only this scheduler touches them while it runs.
+    unsafe {
+        let mut i = 0;
+        while i < MAX_PROCS {
+            *core::ptr::addr_of_mut!(PROCESSES[i]) = Process::empty();
+            i += 1;
+        }
+        core::ptr::addr_of_mut!(NEXT_PID).write_volatile(2);
+        let state = &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+        state.fds = [-2, -3, -3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+        state.cwd = [0; SYS_PATH_MAX];
+        state.cwd[0] = b'/';
+        state.cwd_len = 1;
+
+        let mut image = alloc::vec![0u8; 0x3000];
+        build_elf_image(PARENT_CODE, false, &mut image);
+        let loaded = load_elf_args(&image, &[b"parent"], &[]).ok()?;
+        let init = &mut *core::ptr::addr_of_mut!(PROCESSES[0]);
+        init.state = ProcState::Runnable;
+        init.pid = 1;
+        init.ppid = 0;
+        init.pgid = 1;
+        init.context = UserContext::empty();
+        init.context.rip = loaded.entry;
+        init.context.rsp = loaded.stack_pointer;
+        init.context.rflags = 0x202;
+        if !capture_process(0) {
+            return None;
+        }
+
+        (core::ptr::addr_of!(ferrum_proc_mode) as *mut u8).write_volatile(1);
+        let mut outcome = None;
+        // A generous bound so a scheduler bug reports instead of
+        // spinning forever; the parent program needs ~20 rounds.
+        for _ in 0..10_000 {
+            let Some(idx) = (0..MAX_PROCS).find(|&i| {
+                (*core::ptr::addr_of!(PROCESSES[i])).state == ProcState::Runnable
+            }) else {
+                break;
+            };
+            if !restore_process(idx) {
+                break;
+            }
+            // A woken waiter re-tries its wait against its own
+            // restored address space before it resumes.
+            if (*core::ptr::addr_of!(PROCESSES[idx])).pending_wait {
+                match try_reap(idx) {
+                    Some(result) => {
+                        let proc =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        proc.pending_wait = false;
+                        proc.context.rax = result as u64;
+                    }
+                    None => {
+                        let proc =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        proc.state = ProcState::Waiting;
+                        continue;
+                    }
+                }
+            }
+            let context = (*core::ptr::addr_of!(PROCESSES[idx])).context;
+            let kind = run_user_context(&context);
+            match kind {
+                1..=3 => {
+                    let exit_code =
+                        core::ptr::addr_of!(ferrum_user_exit_code).read_volatile();
+                    let status = if kind == 1 {
+                        ((exit_code & 0xFF) << 8) as i32
+                    } else {
+                        SIGSEGV
+                    };
+                    close_installed_fds();
+                    let pid = (*core::ptr::addr_of!(PROCESSES[idx])).pid;
+                    let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                    proc.state = ProcState::Zombie;
+                    proc.status = status;
+                    proc.pending_wait = false;
+                    // Orphans go to pid 1; a waiting parent wakes.
+                    let mut i = 0;
+                    while i < MAX_PROCS {
+                        let other =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[i]);
+                        if other.state != ProcState::Unused
+                            && other.ppid == pid
+                            && pid != 1
+                        {
+                            other.ppid = 1;
+                        }
+                        if other.state == ProcState::Waiting
+                            && other.pid
+                                == (*core::ptr::addr_of!(PROCESSES[idx])).ppid
+                        {
+                            other.state = ProcState::Runnable;
+                        }
+                        i += 1;
+                    }
+                    if pid == 1 {
+                        outcome = Some((kind, status));
+                        break;
+                    }
+                }
+                4 => {
+                    if !handle_process_event(idx) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        (core::ptr::addr_of!(ferrum_proc_mode) as *mut u8).write_volatile(0);
+        core::ptr::addr_of_mut!(CURRENT_PID).write_volatile(1);
+        core::ptr::addr_of_mut!(CURRENT_PPID).write_volatile(0);
+        let state = &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+        state.fds = [-2, -3, -3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+        state.cwd = [0; SYS_PATH_MAX];
+        state.cwd[0] = b'/';
+        state.cwd_len = 1;
+        outcome
+    }
+}
+
+/// Unit-023 check: run the parent program as pid 1. Its own
+/// checks gate its exit code: fork copy isolation and the
+/// child's execve to /bin/child with argv/envp, wait4 reaping
+/// exit 42, -ECHILD, failed execve (-ENOENT, -ENOEXEC, -EFAULT)
+/// preserving the caller, a SIGSEGV child's signal status, and
+/// WNOHANG, a bad status pointer, rusage and the final reap.
+/// The kernel then verifies the table is clean: every child
+/// reaped, pids 2, 3 and 4 allocated, identity back to pid 1.
+fn process_model_check() -> bool {
+    // SAFETY: interrupts are off and ring-3 setup from unit-022
+    // is in place; the scheduler contract above holds.
+    unsafe {
+        let Some((kind, status)) = process_scheduler() else {
+            serial_write("FerrumOS: process scheduler did not finish\n");
+            return false;
+        };
+        if kind != 1 || status != 0 {
+            serial_write("FerrumOS: parent program kind ");
+            serial_write_u64(kind);
+            serial_write(" status ");
+            serial_write_u64(status as u64);
+            serial_write("\n");
+            return false;
+        }
+        let next_pid = core::ptr::addr_of!(NEXT_PID).read_volatile();
+        let mut live = 0u64;
+        let mut i = 0;
+        while i < MAX_PROCS {
+            let proc = *core::ptr::addr_of!(PROCESSES[i]);
+            if proc.state == ProcState::Runnable
+                || proc.state == ProcState::Waiting
+                || (proc.state == ProcState::Zombie && proc.pid != 1)
+            {
+                live += 1;
+            }
+            i += 1;
+        }
+        if next_pid != 5 || live != 0 || sys(SYS_GETPID, 0, 0, 0) != 1 {
+            serial_write("FerrumOS: process table not clean\n");
+            return false;
+        }
+        serial_write("FerrumOS: process table clean OK\n");
+        serial_write("FerrumOS: unit-023 verified\n");
+        true
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -7407,6 +8529,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !elf_ring3_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !process_model_check() {
         debug_exit(0x11);
         halt_loop()
     }
