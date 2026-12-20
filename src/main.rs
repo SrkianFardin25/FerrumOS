@@ -461,6 +461,11 @@ const SYS_PPOLL: u64 = 271;
 const SYS_PIPE: u64 = 22;
 const SYS_FCNTL: u64 = 72;
 const SYS_PIPE2: u64 = 293;
+const SYS_EPOLL_CREATE: u64 = 213;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_CTL: u64 = 233;
+const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
@@ -520,6 +525,7 @@ const EMFILE: i64 = 24;
 const ENFILE: i64 = 23;
 const EPIPE: i64 = 32;
 const EPERM: i64 = 1;
+const ELOOP: i64 = 40;
 
 /// Open flags (Linux values).
 const O_ACCMODE: u64 = 0o3;
@@ -568,6 +574,36 @@ const POLLWRNORM: u16 = 0x0100;
 const MAX_POLL_FDS: usize = 64;
 const FD_SETSIZE: u64 = 1024;
 
+/// Epoll (unit-027): Linux event bits (the poll bits plus the
+/// epoll-only flags), the ctl operations, and the instance and
+/// entry limits (the role /proc/sys/fs/epoll/max_user_watches
+/// and RLIMIT_NOFILE play on Linux: a full instance is
+/// -ENOSPC, no free instance or descriptor is -ENFILE/-EMFILE).
+/// `struct epoll_event` is packed on x86_64: a u32 events field
+/// and the u64 data field at offset 4, 12 bytes in all. Nesting
+/// epoll instances inside each other is allowed to the Linux
+/// depth of five; a loop or a deeper nest is -ELOOP.
+const EPOLLIN: u32 = 0x0000_0001;
+const EPOLLPRI: u32 = 0x0000_0002;
+const EPOLLOUT: u32 = 0x0000_0004;
+const EPOLLERR: u32 = 0x0000_0008;
+const EPOLLHUP: u32 = 0x0000_0010;
+const EPOLLRDNORM: u32 = 0x0000_0040;
+const EPOLLWRNORM: u32 = 0x0000_0100;
+const EPOLLRDHUP: u32 = 0x0000_2000;
+const EPOLLEXCLUSIVE: u32 = 0x1000_0000;
+const EPOLLWAKEUP: u32 = 0x2000_0000;
+const EPOLLONESHOT: u32 = 0x4000_0000;
+const EPOLLET: u32 = 0x8000_0000;
+const EPOLL_CTL_ADD: u64 = 1;
+const EPOLL_CTL_DEL: u64 = 2;
+const EPOLL_CTL_MOD: u64 = 3;
+const MAX_EPOLL_INSTANCES: usize = 8;
+const MAX_EPOLL_ENTRIES: usize = 16;
+const EPOLL_MAX_NEST: usize = 5;
+/// Linux caps maxevents at INT_MAX / sizeof(struct epoll_event).
+const EPOLL_MAX_EVENTS: i64 = i32::MAX as i64 / 12;
+
 /// One file or directory behind the syscall interface. Files are
 /// addressed by their normalised absolute path.
 #[derive(Clone, Copy)]
@@ -608,6 +644,7 @@ impl SysFile {
 const DESC_FILE: u8 = 0;
 const DESC_PIPE_READ: u8 = 1;
 const DESC_PIPE_WRITE: u8 = 2;
+const DESC_EPOLL: u8 = 3;
 
 #[derive(Clone, Copy)]
 struct OpenDesc {
@@ -619,6 +656,8 @@ struct OpenDesc {
     append: bool,
     kind: u8,
     pipe: usize,
+    /// Epoll instance index, when kind is DESC_EPOLL (unit-027).
+    epoll: usize,
     nonblock: bool,
     /// O_DIRECT packet mode, on a pipe write end (unit-025).
     direct: bool,
@@ -635,6 +674,7 @@ impl OpenDesc {
             append: false,
             kind: DESC_FILE,
             pipe: 0,
+            epoll: 0,
             nonblock: false,
             direct: false,
         }
@@ -655,6 +695,15 @@ struct Pipe {
     /// which F_SETPIPE_SZ may move between one page and
     /// PIPE_MAX_CAP; the storage behind it is PIPE_MAX_CAP.
     cap: usize,
+    /// Readiness generations (unit-027): `read_gen` moves when
+    /// a reader may newly wake (data written, last writer
+    /// closed), `write_gen` when a writer may (space freed,
+    /// last reader closed, capacity grown). Edge-triggered
+    /// epoll entries compare against them, so a second write
+    /// to an undrained pipe is a new edge, as on Linux, while
+    /// draining alone is not.
+    read_gen: u64,
+    write_gen: u64,
     buf: [u8; PIPE_MAX_CAP],
     pkt_end: [u64; PIPE_MAX_CAP / 64],
 }
@@ -667,6 +716,8 @@ impl Pipe {
             head: 0,
             len: 0,
             cap: PIPE_DEFAULT_CAP,
+            read_gen: 0,
+            write_gen: 0,
             buf: [0; PIPE_MAX_CAP],
             pkt_end: [0; PIPE_MAX_CAP / 64],
         }
@@ -682,6 +733,8 @@ impl Pipe {
         self.head = 0;
         self.len = 0;
         self.cap = PIPE_DEFAULT_CAP;
+        self.read_gen = 0;
+        self.write_gen = 0;
         self.pkt_end.fill(0);
     }
 }
@@ -695,6 +748,68 @@ static mut PIPE_RESIZE_BUF: [u8; PIPE_MAX_CAP] = [0; PIPE_MAX_CAP];
 static mut PIPE_RESIZE_PKT: [u64; PIPE_MAX_CAP / 64] =
     [0; PIPE_MAX_CAP / 64];
 
+/// One epoll interest (unit-027): the descriptor number it was
+/// registered with and the open description behind it (the
+/// Linux (file, fd) key, so a dup of the same description under
+/// another number is a separate interest, and closing the
+/// registered number while a dup lives keeps the interest).
+/// `target` is a description index, or -2/-3 for stdin/console.
+/// `disabled` is the EPOLLONESHOT latch, cleared by
+/// EPOLL_CTL_MOD; `et_ready`/`et_gen` remember the last
+/// edge-triggered delivery, so an undrained descriptor is not
+/// reported twice until a new edge (a generation move) arrives.
+#[derive(Clone, Copy)]
+struct EpollEntry {
+    used: bool,
+    fd: i32,
+    target: i32,
+    events: u32,
+    data: u64,
+    disabled: bool,
+    et_ready: bool,
+    et_gen: u64,
+}
+
+impl EpollEntry {
+    const fn empty() -> Self {
+        EpollEntry {
+            used: false,
+            fd: -1,
+            target: -1,
+            events: 0,
+            data: 0,
+            disabled: false,
+            et_ready: false,
+            et_gen: 0,
+        }
+    }
+}
+
+/// One epoll instance (unit-027): its interest list. The
+/// instance lives behind an open description, so dup and fork
+/// share it and it is freed when the last descriptor closes,
+/// exactly as on Linux.
+#[derive(Clone, Copy)]
+struct EpollInstance {
+    used: bool,
+    entries: [EpollEntry; MAX_EPOLL_ENTRIES],
+    /// Where the next collect starts: delivered interests
+    /// rotate to the back of the ready list, as on Linux, so
+    /// repeated maxevents=1 waits walk the ready set instead
+    /// of returning the same interest forever.
+    cursor: usize,
+}
+
+impl EpollInstance {
+    const fn empty() -> Self {
+        EpollInstance {
+            used: false,
+            entries: [EpollEntry::empty(); MAX_EPOLL_ENTRIES],
+            cursor: 0,
+        }
+    }
+}
+
 /// Kernel state behind the syscall ABI: files, descriptors, the
 /// current directory and the program break arena.
 struct SyscallState {
@@ -707,6 +822,14 @@ struct SyscallState {
     /// descriptor, not of the description dup shares.
     fd_cloexec: [bool; SYS_MAX_FDS],
     pipes: [Pipe; MAX_PIPES],
+    epolls: [EpollInstance; MAX_EPOLL_INSTANCES],
+    /// EPOLLEXCLUSIVE claims (unit-027): (target, generation,
+    /// instance) of the last exclusive delivery for a target,
+    /// so a second instance watching the same descriptor
+    /// exclusively is not woken for the same edge. The claim
+    /// ring is overwritten oldest-first.
+    exclusive_claims: [(i32, u64, usize); MAX_EPOLL_ENTRIES],
+    exclusive_next: usize,
     cwd: [u8; SYS_PATH_MAX],
     cwd_len: usize,
     brk_arena: [u8; SYS_BRK_MAX],
@@ -729,6 +852,9 @@ impl SyscallState {
             fds: [-2, -3, -3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
             fd_cloexec: [false; SYS_MAX_FDS],
             pipes: [Pipe::empty(); MAX_PIPES],
+            epolls: [EpollInstance::empty(); MAX_EPOLL_INSTANCES],
+            exclusive_claims: [(-1, 0, usize::MAX); MAX_EPOLL_ENTRIES],
+            exclusive_next: 0,
             cwd,
             cwd_len: 1,
             brk_arena: [0; SYS_BRK_MAX],
@@ -824,6 +950,7 @@ impl SyscallState {
             desc.refs -= 1;
             let kind = desc.kind;
             let pipe_idx = desc.pipe;
+            let epoll_idx = desc.epoll;
             if desc.refs == 0 {
                 desc.used = false;
                 if kind == DESC_FILE {
@@ -834,21 +961,48 @@ impl SyscallState {
                         file.used = false;
                     }
                 }
+                // The last descriptor of a watched description
+                // removes its epoll interests everywhere, and
+                // the last descriptor of an epoll instance
+                // frees the instance, as on Linux (unit-027).
+                // A dup still holding the description keeps
+                // both alive, so this runs only at refs == 0.
+                for instance in &mut self.epolls {
+                    for entry in &mut instance.entries {
+                        if entry.used && entry.target == slot {
+                            entry.used = false;
+                        }
+                    }
+                }
+                if kind == DESC_EPOLL {
+                    self.epolls[epoll_idx] = EpollInstance::empty();
+                }
             }
-            if kind != DESC_FILE {
+            if kind == DESC_PIPE_READ || kind == DESC_PIPE_WRITE {
                 // The last description of a pipe frees it; any
                 // close can turn a blocked read into EOF or a
                 // blocked write into SIGPIPE, so wake them all
-                // to re-try (unit-025).
-                let still_open = self
-                    .descs
-                    .iter()
-                    .any(|desc| desc.used && desc.kind != DESC_FILE && desc.pipe == pipe_idx);
+                // to re-try (unit-025). The generation move is
+                // the edge epoll reports for EOF/EPOLLERR.
+                if kind == DESC_PIPE_WRITE {
+                    self.pipes[pipe_idx].read_gen += 1;
+                } else {
+                    self.pipes[pipe_idx].write_gen += 1;
+                }
+                let still_open = self.descs.iter().any(|desc| {
+                    desc.used
+                        && (desc.kind == DESC_PIPE_READ
+                            || desc.kind == DESC_PIPE_WRITE)
+                        && desc.pipe == pipe_idx
+                });
                 if !still_open {
                     self.pipes[pipe_idx].reset();
                 }
-                wake_pipe_waiters();
             }
+            // Any close can change readiness (EOF, an interest
+            // removed, an instance freed): wake every waiter
+            // to re-try against the new state.
+            wake_pipe_waiters();
         }
         0
     }
@@ -1024,6 +1178,9 @@ fn do_read(
     if count == 0 {
         return IoOutcome::Done(0);
     }
+    if desc.kind == DESC_EPOLL {
+        return IoOutcome::Done(-EINVAL); // epoll fds cannot be read.
+    }
     if desc.kind == DESC_PIPE_READ {
         let pipe = &state.pipes[desc.pipe];
         if pipe.len == 0 {
@@ -1077,6 +1234,7 @@ fn do_read(
         }
         pipe.head = (pipe.head + consumed) % pipe.cap;
         pipe.len -= consumed;
+        pipe.write_gen += 1;
         if pipe.len == 0 {
             pipe.head = 0;
         }
@@ -1138,6 +1296,9 @@ fn do_write(
     if count == 0 {
         return (IoOutcome::Done(0), false);
     }
+    if desc.kind == DESC_EPOLL {
+        return (IoOutcome::Done(-EINVAL), false);
+    }
     if desc.kind == DESC_PIPE_WRITE {
         let (readers, _) = state.pipe_refs(desc.pipe);
         if readers == 0 {
@@ -1172,6 +1333,7 @@ fn do_write(
             pipe.pkt_end[pos / 64] |= 1u64 << (pos % 64);
         }
         pipe.len += n;
+        pipe.read_gen += 1;
         // New data (or a reader's EOF) may wake a blocked reader.
         wake_pipe_waiters();
         return (IoOutcome::Done(n as i64), false);
@@ -1240,6 +1402,7 @@ fn do_pipe(state: &mut SyscallState, flags: u64) -> Result<(i64, i64), i64> {
             append: false,
             kind,
             pipe: pipe_idx,
+            epoll: 0,
             nonblock: flags & O_NONBLOCK != 0,
             direct,
         };
@@ -1343,6 +1506,7 @@ fn set_pipe_size(state: &mut SyscallState, pipe_idx: usize, arg: u64) -> i64 {
         pipe.pkt_end.copy_from_slice(scratch_pkt);
         pipe.head = 0;
         pipe.cap = new_cap;
+        pipe.write_gen += 1;
     }
     wake_pipe_waiters();
     new_cap as i64
@@ -1523,13 +1687,76 @@ fn timeval_ns(sec: i64, usec: i64) -> Result<u64, i64> {
         .saturating_add((usec as u64).saturating_mul(1_000)))
 }
 
-/// The full readiness mask of one descriptor (unit-026), before
-/// it is filtered by what the caller asked for: a regular file
-/// or directory is always ready both ways, stdin is at EOF
+/// The full readiness mask of one open description (unit-026,
+/// widened to the epoll bits in unit-027), before it is
+/// filtered by what the caller asked for: a regular file or
+/// directory is always ready both ways, stdin is at EOF
 /// (POLLHUP, as a closed input reports on Linux), the console
 /// is always writable, a pipe read end reports data and the
-/// last writer going away, and a pipe write end reports space
-/// and the last reader going away (POLLERR, with POLLOUT).
+/// last writer going away, a pipe write end reports space and
+/// the last reader going away (POLLERR, with POLLOUT), and an
+/// epoll instance reports readable while any of its interests
+/// is deliverable (nesting, to the Linux depth). `target` is a
+/// description index or -2/-3 for stdin/console.
+fn desc_poll_mask(state: &SyscallState, target: i32, depth: usize) -> u32 {
+    match target {
+        -2 => u32::from(POLLHUP),
+        -3 => u32::from(POLLOUT | POLLWRNORM),
+        slot if slot >= 0 && (slot as usize) < SYS_MAX_FDS => {
+            let desc = state.descs[slot as usize];
+            if !desc.used {
+                return 0;
+            }
+            match desc.kind {
+                DESC_PIPE_READ => {
+                    let mut mask = 0u32;
+                    if state.pipes[desc.pipe].len > 0 {
+                        mask |= u32::from(POLLIN | POLLRDNORM);
+                    }
+                    let (_, writers) = state.pipe_refs(desc.pipe);
+                    if writers == 0 {
+                        mask |= u32::from(POLLHUP);
+                    }
+                    mask
+                }
+                DESC_PIPE_WRITE => {
+                    let (readers, _) = state.pipe_refs(desc.pipe);
+                    if readers == 0 {
+                        u32::from(POLLERR | POLLOUT | POLLWRNORM)
+                    } else if state.pipes[desc.pipe].len
+                        < state.pipes[desc.pipe].cap
+                    {
+                        u32::from(POLLOUT | POLLWRNORM)
+                    } else {
+                        0
+                    }
+                }
+                DESC_EPOLL => {
+                    if depth >= EPOLL_MAX_NEST {
+                        return 0;
+                    }
+                    let instance = &state.epolls[desc.epoll];
+                    if instance.used
+                        && instance.entries.iter().any(|entry| {
+                            entry.used
+                                && epoll_entry_mask(state, entry, depth + 1)
+                                    != 0
+                        })
+                    {
+                        EPOLLIN | EPOLLRDNORM
+                    } else {
+                        0
+                    }
+                }
+                _ => u32::from(POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM),
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// The readiness mask of one descriptor number, for poll and
+/// select (unit-026): an unopened number is POLLNVAL.
 fn fd_poll_mask(state: &SyscallState, fd: i32) -> u16 {
     if fd < 0 {
         return 0;
@@ -1537,37 +1764,402 @@ fn fd_poll_mask(state: &SyscallState, fd: i32) -> u16 {
     if fd as usize >= SYS_MAX_FDS || state.fds[fd as usize] == -1 {
         return POLLNVAL;
     }
-    match state.fds[fd as usize] {
-        -2 => POLLHUP,
-        -3 => POLLOUT | POLLWRNORM,
-        slot => {
+    desc_poll_mask(state, state.fds[fd as usize], 0) as u16
+}
+
+/// The readiness generation of a watched description
+/// (unit-027): the counter whose move is a new edge for an
+/// edge-triggered interest. Pipes carry one per direction; an
+/// epoll instance folds its interests' generations and masks
+/// together, so an underlying edge moves the outer generation
+/// too; stdin and the console never move.
+fn desc_ready_gen(state: &SyscallState, target: i32, depth: usize) -> u64 {
+    match target {
+        slot if slot >= 0 && (slot as usize) < SYS_MAX_FDS => {
             let desc = state.descs[slot as usize];
+            if !desc.used {
+                return 0;
+            }
             match desc.kind {
-                DESC_PIPE_READ => {
-                    let mut mask = 0;
-                    if state.pipes[desc.pipe].len > 0 {
-                        mask |= POLLIN | POLLRDNORM;
+                DESC_PIPE_READ => state.pipes[desc.pipe].read_gen,
+                DESC_PIPE_WRITE => state.pipes[desc.pipe].write_gen,
+                DESC_EPOLL => {
+                    if depth >= EPOLL_MAX_NEST {
+                        return 0;
                     }
-                    let (_, writers) = state.pipe_refs(desc.pipe);
-                    if writers == 0 {
-                        mask |= POLLHUP;
+                    let mut gen = 0x9E37_79B9_7F4A_7C15u64;
+                    for entry in &state.epolls[desc.epoll].entries {
+                        if entry.used {
+                            gen = gen
+                                .wrapping_mul(0x100_0000_01B3)
+                                ^ desc_ready_gen(state, entry.target, depth + 1)
+                                ^ u64::from(epoll_entry_mask(
+                                    state,
+                                    entry,
+                                    depth + 1,
+                                ));
+                        }
                     }
-                    mask
+                    gen
                 }
-                DESC_PIPE_WRITE => {
-                    let (readers, _) = state.pipe_refs(desc.pipe);
-                    if readers == 0 {
-                        POLLERR | POLLOUT | POLLWRNORM
-                    } else if state.pipes[desc.pipe].len < state.pipes[desc.pipe].cap {
-                        POLLOUT | POLLWRNORM
-                    } else {
-                        0
-                    }
-                }
-                _ => POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// The event mask one epoll interest would report right now
+/// (unit-027), or 0 when it is not deliverable: the requested
+/// bits that are ready, plus EPOLLERR and EPOLLHUP whether or
+/// not they were requested, as on Linux. A one-shot interest
+/// that has fired reports nothing until EPOLL_CTL_MOD re-arms
+/// it, and an edge-triggered interest reports once per edge:
+/// ready, then quiet until the generation moves (new data,
+/// EOF, freed space) or readiness drops and returns.
+fn epoll_entry_mask(
+    state: &SyscallState,
+    entry: &EpollEntry,
+    depth: usize,
+) -> u32 {
+    if entry.disabled {
+        return 0;
+    }
+    let ready = desc_poll_mask(state, entry.target, depth);
+    let reported = ready & (entry.events | EPOLLERR | EPOLLHUP);
+    if reported == 0 {
+        return 0;
+    }
+    if entry.events & EPOLLET != 0
+        && entry.et_ready
+        && entry.et_gen == desc_ready_gen(state, entry.target, depth)
+    {
+        return 0;
+    }
+    reported
+}
+
+/// Collect up to `maxevents` deliverable interests of epoll
+/// instance `inst` (unit-027) into `out` as (events, data)
+/// pairs, with the entry indices in `indices`, returning the
+/// count. Nothing is committed here: the caller writes the
+/// results to the caller first and then calls
+/// `epoll_commit`, so a faulting result buffer loses no edge
+/// and fires no one-shot, and interests beyond `maxevents`
+/// stay deliverable for the next wait, as on Linux. An
+/// EPOLLEXCLUSIVE interest another instance already claimed
+/// for this generation is skipped.
+fn epoll_collect(
+    state: &SyscallState,
+    inst: usize,
+    maxevents: usize,
+    out: &mut [(u32, u64); MAX_EPOLL_ENTRIES],
+    indices: &mut [usize; MAX_EPOLL_ENTRIES],
+) -> usize {
+    let mut count = 0usize;
+    let cursor = state.epolls[inst].cursor;
+    for step in 0..MAX_EPOLL_ENTRIES {
+        let i = (cursor + step) % MAX_EPOLL_ENTRIES;
+        let entry = &state.epolls[inst].entries[i];
+        if count >= maxevents.min(MAX_EPOLL_ENTRIES) {
+            break;
+        }
+        if !entry.used {
+            continue;
+        }
+        let reported = epoll_entry_mask(state, entry, 0);
+        if reported == 0 {
+            continue;
+        }
+        if entry.events & EPOLLEXCLUSIVE != 0 {
+            let gen = desc_ready_gen(state, entry.target, 0);
+            let claimed = state.exclusive_claims.iter().any(|&(target, at, by)| {
+                target == entry.target && at == gen && by != inst
+            });
+            if claimed {
+                continue;
+            }
+        }
+        out[count] = (reported, entry.data);
+        indices[count] = i;
+        count += 1;
+    }
+    count
+}
+
+/// Commit a delivered epoll result set (unit-027): the
+/// delivered edge-triggered interests remember this edge, the
+/// delivered one-shot interests latch off until re-armed, and
+/// exclusive deliveries claim their generation. Interests
+/// that are no longer ready forget their edge, so readiness
+/// returning is reported again.
+fn epoll_commit(
+    state: &mut SyscallState,
+    inst: usize,
+    indices: &[usize],
+) {
+    let mut forget = [false; MAX_EPOLL_ENTRIES];
+    for (i, entry) in state.epolls[inst].entries.iter().enumerate() {
+        if entry.used
+            && desc_poll_mask(state, entry.target, 0)
+                & (entry.events | EPOLLERR | EPOLLHUP)
+                == 0
+        {
+            forget[i] = true;
+        }
+    }
+    for (i, entry) in state.epolls[inst].entries.iter_mut().enumerate() {
+        if forget[i] {
+            entry.et_ready = false;
+        }
+    }
+    for &i in indices {
+        let entry = state.epolls[inst].entries[i];
+        if !entry.used {
+            continue;
+        }
+        let gen = desc_ready_gen(state, entry.target, 0);
+        if entry.events & EPOLLEXCLUSIVE != 0 {
+            let at = state.exclusive_next;
+            state.exclusive_claims[at] = (entry.target, gen, inst);
+            state.exclusive_next = (at + 1) % MAX_EPOLL_ENTRIES;
+        }
+        let slot = &mut state.epolls[inst].entries[i];
+        slot.et_ready = true;
+        slot.et_gen = gen;
+        if entry.events & EPOLLONESHOT != 0 {
+            slot.disabled = true;
+        }
+    }
+    if let Some(&last) = indices.last() {
+        state.epolls[inst].cursor = (last + 1) % MAX_EPOLL_ENTRIES;
+    }
+}
+
+/// The nesting depth of epoll instance `inst` (unit-027): one
+/// plus the deepest epoll interest inside it. Cycles cannot
+/// be built (epoll_ctl refuses them), so this terminates.
+fn epoll_depth(state: &SyscallState, inst: usize, depth: usize) -> usize {
+    if depth > EPOLL_MAX_NEST {
+        return depth;
+    }
+    let mut deepest = 0usize;
+    for entry in &state.epolls[inst].entries {
+        if entry.used && entry.target >= 0 {
+            let desc = state.descs[entry.target as usize];
+            if desc.used && desc.kind == DESC_EPOLL {
+                deepest = deepest.max(epoll_depth(state, desc.epoll, depth + 1));
             }
         }
     }
+    deepest + 1
+}
+
+/// True when epoll instance `inst` already watches instance
+/// `wanted`, directly or through nested instances: adding the
+/// reverse interest would close a loop (-ELOOP, unit-027).
+fn epoll_reaches(
+    state: &SyscallState,
+    inst: usize,
+    wanted: usize,
+    depth: usize,
+) -> bool {
+    if inst == wanted {
+        return true;
+    }
+    if depth > EPOLL_MAX_NEST {
+        return false;
+    }
+    state.epolls[inst].entries.iter().any(|entry| {
+        entry.used
+            && entry.target >= 0
+            && {
+                let desc = state.descs[entry.target as usize];
+                desc.used
+                    && desc.kind == DESC_EPOLL
+                    && epoll_reaches(state, desc.epoll, wanted, depth + 1)
+            }
+    })
+}
+
+/// Create an epoll instance (unit-027) behind a new
+/// descriptor: -EMFILE when the descriptor table is full,
+/// -ENFILE when no instance or description is free, as on
+/// Linux. The description is O_RDWR, as fcntl F_GETFL reports
+/// for an epoll descriptor on Linux.
+fn do_epoll_create(state: &mut SyscallState, cloexec: bool) -> i64 {
+    if !state.fds.contains(&-1) {
+        return -EMFILE;
+    }
+    let Some(inst) = state.epolls.iter().position(|e| !e.used) else {
+        return -ENFILE;
+    };
+    let Some(desc_idx) = state.descs.iter().position(|desc| !desc.used)
+    else {
+        return -ENFILE;
+    };
+    state.epolls[inst] = EpollInstance::empty();
+    state.epolls[inst].used = true;
+    state.descs[desc_idx] = OpenDesc {
+        used: true,
+        refs: 1,
+        file: 0,
+        offset: 0,
+        access: O_RDWR,
+        append: false,
+        kind: DESC_EPOLL,
+        pipe: 0,
+        epoll: inst,
+        nonblock: false,
+        direct: false,
+    };
+    match state.alloc_fd_from(desc_idx, 0, cloexec) {
+        Ok(fd) => fd,
+        Err(err) => {
+            state.descs[desc_idx].used = false;
+            state.epolls[inst].used = false;
+            err
+        }
+    }
+}
+
+/// epoll_ctl core (unit-027), shared by the direct dispatch
+/// and the process scheduler; `event` is the copied-in
+/// (events, data) for ADD/MOD, whose -EFAULT the caller gives
+/// first, as Linux copies the event before checking either
+/// descriptor. Error order matches the host kernel: -EBADF
+/// for either descriptor, -EINVAL when epfd is not an epoll
+/// instance, is the target itself, or the operation is
+/// unknown, -EPERM for a regular file or directory, -EEXIST
+/// for a duplicate ADD, -ENOENT for MOD/DEL of an interest
+/// that is not there, -ELOOP for a nesting loop or a nest
+/// deeper than five, -ENOSPC for a full instance, and
+/// -EINVAL for EPOLLEXCLUSIVE combined with EPOLLONESHOT or
+/// used with MOD. A successful change wakes every readiness
+/// waiter to re-try, as a peer's epoll_wait may now complete.
+fn do_epoll_ctl(
+    state: &mut SyscallState,
+    epfd: u64,
+    op: u64,
+    fd: u64,
+    event: Option<(u32, u64)>,
+) -> i64 {
+    if epfd >= SYS_MAX_FDS as u64 || state.fds[epfd as usize] == -1 {
+        return -EBADF;
+    }
+    if fd >= SYS_MAX_FDS as u64 || state.fds[fd as usize] == -1 {
+        return -EBADF;
+    }
+    let ep_target = state.fds[epfd as usize];
+    let target = state.fds[fd as usize];
+    if ep_target < 0
+        || state.descs[ep_target as usize].kind != DESC_EPOLL
+        || ep_target == target
+    {
+        return -EINVAL;
+    }
+    if op != EPOLL_CTL_ADD && op != EPOLL_CTL_DEL && op != EPOLL_CTL_MOD {
+        return -EINVAL;
+    }
+    let inst = state.descs[ep_target as usize].epoll;
+    let existing = state.epolls[inst]
+        .entries
+        .iter()
+        .position(|entry| entry.used && entry.fd == fd as i32 && entry.target == target);
+    match op {
+        EPOLL_CTL_ADD => {
+            let Some((events, data)) = event else {
+                return -EFAULT;
+            };
+            if events & EPOLLEXCLUSIVE != 0 && events & EPOLLONESHOT != 0 {
+                return -EINVAL;
+            }
+            if target >= 0
+                && state.descs[target as usize].kind == DESC_FILE
+            {
+                return -EPERM;
+            }
+            if existing.is_some() {
+                return -EEXIST;
+            }
+            if target >= 0
+                && state.descs[target as usize].kind == DESC_EPOLL
+            {
+                let inner = state.descs[target as usize].epoll;
+                if epoll_reaches(state, inner, inst, 0)
+                    || epoll_depth(state, inner, 0) >= EPOLL_MAX_NEST
+                {
+                    return -ELOOP;
+                }
+            }
+            let Some(slot) = state.epolls[inst]
+                .entries
+                .iter()
+                .position(|entry| !entry.used)
+            else {
+                return -ENOSPC;
+            };
+            state.epolls[inst].entries[slot] = EpollEntry {
+                used: true,
+                fd: fd as i32,
+                target,
+                events,
+                data,
+                disabled: false,
+                et_ready: false,
+                et_gen: 0,
+            };
+        }
+        EPOLL_CTL_MOD => {
+            let Some((events, data)) = event else {
+                return -EFAULT;
+            };
+            if events & EPOLLEXCLUSIVE != 0 {
+                return -EINVAL;
+            }
+            let Some(slot) = existing else {
+                return -ENOENT;
+            };
+            let entry = &mut state.epolls[inst].entries[slot];
+            entry.events = events;
+            entry.data = data;
+            // MOD re-arms a fired one-shot and is a fresh
+            // edge for an edge-triggered interest, as on
+            // Linux: ready data is reported again.
+            entry.disabled = false;
+            entry.et_ready = false;
+        }
+        _ => {
+            let Some(slot) = existing else {
+                return -ENOENT;
+            };
+            state.epolls[inst].entries[slot].used = false;
+        }
+    }
+    wake_pipe_waiters();
+    0
+}
+
+/// Validate an epoll_wait call's descriptors (unit-027):
+/// -EBADF for an unopened epfd, -EINVAL when it is not an
+/// epoll instance or maxevents is outside 1..=EPOLL_MAX_EVENTS,
+/// in the host kernel's order. Returns the instance index.
+fn epoll_wait_instance(
+    state: &SyscallState,
+    epfd: u64,
+    maxevents: i64,
+) -> Result<usize, i64> {
+    if epfd >= SYS_MAX_FDS as u64 || state.fds[epfd as usize] == -1 {
+        return Err(-EBADF);
+    }
+    let target = state.fds[epfd as usize];
+    if target < 0 || state.descs[target as usize].kind != DESC_EPOLL {
+        return Err(-EINVAL);
+    }
+    if maxevents <= 0 || maxevents > EPOLL_MAX_EVENTS {
+        return Err(-EINVAL);
+    }
+    Ok(state.descs[target as usize].epoll)
 }
 
 /// Evaluate a poll array against the current state, filling
@@ -1799,6 +2391,7 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
                 append: flags & O_APPEND != 0,
                 kind: DESC_FILE,
                 pipe: 0,
+                epoll: 0,
                 nonblock: flags & O_NONBLOCK != 0,
                 direct: false,
             };
@@ -1837,6 +2430,16 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
                 Err(err) => err,
                 Ok(desc_idx) => {
                     let desc = state.descs[desc_idx];
+                    if desc.kind == DESC_EPOLL {
+                        // An anonymous-inode descriptor: mode
+                        // 0600 with no file type, as on Linux.
+                        return fill_stat(
+                            args[1],
+                            0o600,
+                            0,
+                            0xE000 + desc.epoll as u64,
+                        );
+                    }
                     if desc.kind != DESC_FILE {
                         // A pipe is a FIFO, mode 0600, size 0.
                         return fill_stat(
@@ -1862,6 +2465,9 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
                 Err(err) => return err,
             };
             let desc = state.descs[desc_idx];
+            if desc.kind == DESC_EPOLL {
+                return 0; // Linux lets lseek on epoll succeed.
+            }
             if desc.kind != DESC_FILE {
                 return -ESPIPE; // Pipes cannot be seeked.
             }
@@ -2370,6 +2976,107 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
                 }
             }
             ready
+        }
+        SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 => {
+            // Direct dispatch (unit-027). epoll_create's size
+            // must be positive and is otherwise ignored;
+            // epoll_create1 takes only EPOLL_CLOEXEC.
+            if number == SYS_EPOLL_CREATE {
+                if args[0] as i32 <= 0 {
+                    return -EINVAL;
+                }
+                do_epoll_create(state, false)
+            } else if args[0] & !O_CLOEXEC != 0 {
+                -EINVAL
+            } else {
+                do_epoll_create(state, args[0] & O_CLOEXEC != 0)
+            }
+        }
+        SYS_EPOLL_CTL => {
+            // The event is copied in first for ADD/MOD, so a
+            // null event is -EFAULT before either descriptor
+            // is checked, as on Linux; DEL ignores it.
+            let event = if args[1] == EPOLL_CTL_ADD || args[1] == EPOLL_CTL_MOD
+            {
+                if args[3] == 0 {
+                    return -EFAULT;
+                }
+                // SAFETY: the caller passes a readable packed
+                // struct epoll_event; its 12 bytes are read.
+                let (events, data) = unsafe {
+                    (
+                        (args[3] as *const u32).read_unaligned(),
+                        (args[3] as *const u8).add(4).cast::<u64>()
+                            .read_unaligned(),
+                    )
+                };
+                Some((events, data))
+            } else {
+                None
+            };
+            do_epoll_ctl(state, args[0], args[1], args[2], event)
+        }
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+            // Direct dispatch, as for poll: no peer can change
+            // readiness here, so a finite timeout elapses
+            // against the tick clock. The pwait signal mask
+            // has no process to apply to; only its size is
+            // validated, before the descriptors, as on Linux.
+            if number == SYS_EPOLL_PWAIT && args[4] != 0 && args[5] != 8 {
+                return -EINVAL;
+            }
+            let inst = match epoll_wait_instance(
+                state,
+                args[0],
+                args[2] as i32 as i64,
+            ) {
+                Ok(inst) => inst,
+                Err(err) => return err,
+            };
+            let timeout_ms = args[3] as i32;
+            let deadline = if timeout_ms < 0 {
+                None
+            } else {
+                Some(deadline_after_ns(timeout_ms as u64 * 1_000_000))
+            };
+            loop {
+                let mut out = [(0u32, 0u64); MAX_EPOLL_ENTRIES];
+                let mut indices = [0usize; MAX_EPOLL_ENTRIES];
+                let count = epoll_collect(
+                    state,
+                    inst,
+                    args[2] as usize,
+                    &mut out,
+                    &mut indices,
+                );
+                if count > 0 {
+                    if args[1] == 0 {
+                        return -EFAULT;
+                    }
+                    let mut i = 0usize;
+                    while i < count {
+                        // SAFETY: the caller passes a writable
+                        // array of maxevents packed struct
+                        // epoll_event; only the first `count`
+                        // 12-byte records are written.
+                        unsafe {
+                            let at = (args[1] as *mut u8).add(i * 12);
+                            (at as *mut u32).write_unaligned(out[i].0);
+                            at.add(4)
+                                .cast::<u64>()
+                                .write_unaligned(out[i].1);
+                        }
+                        i += 1;
+                    }
+                    epoll_commit(state, inst, &indices[..count]);
+                    return count as i64;
+                }
+                match deadline {
+                    Some(at) if ticks_now() >= at => return 0,
+                    Some(at) => wait_until_tick(at),
+                    None => wait_until_tick(ticks_now() + 1),
+                }
+            }
         }
         SYS_EXIT | SYS_EXIT_GROUP => args[0] as i64,
         _ => -ENOSYS,
@@ -7288,6 +7995,22 @@ core::arch::global_asm!(
     "je ferrum_syscall_process",
     "cmp rax, 271",
     "je ferrum_syscall_process",
+    // Unit-027 epoll calls run in process context too:
+    // epoll_wait/epoll_pwait may park the caller until a peer
+    // writes, closes or the timeout expires (pwait swapping
+    // the signal mask atomically), and epoll_ctl can wake a
+    // peer's wait. Outside the scheduler they fall through to
+    // the dispatch, which answers against the tick clock.
+    "cmp rax, 213",
+    "je ferrum_syscall_process",
+    "cmp rax, 232",
+    "je ferrum_syscall_process",
+    "cmp rax, 233",
+    "je ferrum_syscall_process",
+    "cmp rax, 281",
+    "je ferrum_syscall_process",
+    "cmp rax, 291",
+    "je ferrum_syscall_process",
     "jmp ferrum_syscall_dispatch_path",
     "ferrum_syscall_process:",
     "cmp byte ptr [rip + ferrum_proc_mode], 0",
@@ -8188,6 +8911,34 @@ extern "sysv64" fn ferrum_syscall_dispatch(
                         || arg6 == 0
                         || user_range_ok(arg6, 16, false))
             }
+        }
+        // Epoll (unit-027): a null event is the dispatch's
+        // -EFAULT to give in Linux's order, and a null result
+        // array faults only when events are ready, so only a
+        // non-null pointer is range-checked here.
+        SYS_EPOLL_CTL => {
+            (arg2 != EPOLL_CTL_ADD && arg2 != EPOLL_CTL_MOD)
+                || arg4 == 0
+                || user_range_ok(arg4, 12, false)
+        }
+        SYS_EPOLL_WAIT => {
+            arg2 == 0
+                || (arg3 as i32) <= 0
+                || user_range_ok(
+                    arg2,
+                    arg3.min(MAX_EPOLL_ENTRIES as u64) * 12,
+                    true,
+                )
+        }
+        SYS_EPOLL_PWAIT => {
+            (arg2 == 0
+                || (arg3 as i32) <= 0
+                || user_range_ok(
+                    arg2,
+                    arg3.min(MAX_EPOLL_ENTRIES as u64) * 12,
+                    true,
+                ))
+                && (arg5 == 0 || user_range_ok(arg5, 8, false))
         }
         _ => true,
     };
@@ -10214,6 +10965,13 @@ struct Process {
     /// READY_POLL / READY_SELECT, indexed by process slot.
     pending_ready: bool,
     ready_is_select: bool,
+    /// A blocked epoll_wait/epoll_pwait (unit-027) reuses the
+    /// readiness wait: the instance, the result array in
+    /// `ready_ptr` and its capacity. The deadline and the
+    /// pwait mask swap are the shared fields below.
+    ready_is_epoll: bool,
+    ready_epoll_inst: usize,
+    ready_maxevents: usize,
     ready_nfds: u64,
     ready_ptr: u64,
     ready_set_ptrs: [u64; 3],
@@ -10271,6 +11029,9 @@ impl Process {
             io_done: 0,
             pending_ready: false,
             ready_is_select: false,
+            ready_is_epoll: false,
+            ready_epoll_inst: 0,
+            ready_maxevents: 0,
             ready_nfds: 0,
             ready_ptr: 0,
             ready_set_ptrs: [0; 3],
@@ -11101,7 +11862,50 @@ unsafe fn try_ready(idx: usize) -> Option<i64> {
         let expired =
             proc.ready_has_deadline && ticks_now() >= proc.ready_deadline;
         let mut write_failed = false;
-        let result = if proc.ready_is_select {
+        let result = if proc.ready_is_epoll {
+            // Epoll (unit-027): collect, write the packed
+            // 12-byte records, and commit the edge/one-shot
+            // state only once the results are safely in the
+            // caller's memory, so a faulting buffer is
+            // -EFAULT and loses nothing.
+            let mut out = [(0u32, 0u64); MAX_EPOLL_ENTRIES];
+            let mut indices = [0usize; MAX_EPOLL_ENTRIES];
+            let count = epoll_collect(
+                state,
+                proc.ready_epoll_inst,
+                proc.ready_maxevents,
+                &mut out,
+                &mut indices,
+            );
+            if count == 0 && !expired {
+                return None;
+            }
+            if count > 0 {
+                let mut bytes = [0u8; MAX_EPOLL_ENTRIES * 12];
+                let mut i = 0usize;
+                while i < count {
+                    bytes[i * 12..i * 12 + 4]
+                        .copy_from_slice(&out[i].0.to_le_bytes());
+                    bytes[i * 12 + 4..i * 12 + 12]
+                        .copy_from_slice(&out[i].1.to_le_bytes());
+                    i += 1;
+                }
+                if proc.ready_ptr == 0
+                    || !write_user_bytes(proc.ready_ptr, &bytes[..count * 12])
+                {
+                    write_failed = true;
+                } else {
+                    let state =
+                        &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+                    epoll_commit(
+                        state,
+                        proc.ready_epoll_inst,
+                        &indices[..count],
+                    );
+                }
+            }
+            count as i64
+        } else if proc.ready_is_select {
             let input = *core::ptr::addr_of!(READY_SELECT[idx]);
             match eval_select(state, proc.ready_nfds, input, proc.ready_bad_high)
             {
@@ -11830,6 +12634,7 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                 let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
                 proc.pending_ready = true;
                 proc.ready_is_select = false;
+                proc.ready_is_epoll = false;
                 proc.ready_nfds = saved.rsi;
                 proc.ready_ptr = saved.rdi;
                 proc.ready_set_ptrs = [0; 3];
@@ -12005,6 +12810,7 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                 let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
                 proc.pending_ready = true;
                 proc.ready_is_select = true;
+                proc.ready_is_epoll = false;
                 proc.ready_nfds = nfds;
                 proc.ready_ptr = 0;
                 proc.ready_set_ptrs = set_ptrs;
@@ -12014,6 +12820,159 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                     timeout_ns.map_or(0, deadline_after_ns);
                 proc.ready_timeout_ptr = saved.r8;
                 proc.ready_timeout_is_timeval = event == SYS_SELECT;
+                proc.ready_original_ns = timeout_ns.unwrap_or(0);
+                proc.ready_mask_swapped = new_mask.is_some();
+                proc.ready_saved_mask = proc.blocked;
+                if let Some(mask) = new_mask {
+                    proc.blocked =
+                        mask & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
+                }
+                match try_ready(idx) {
+                    Some(result) => {
+                        let proc =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        proc.context.rax = result as u64;
+                        proc.state = ProcState::Runnable;
+                    }
+                    None => {
+                        let proc_now = *core::ptr::addr_of!(PROCESSES[idx]);
+                        let interrupting = deliverable_signal(&proc_now)
+                            .filter(|&sig| signal_wakes(&proc_now, sig));
+                        let proc =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        match interrupting {
+                            Some(sig)
+                                if proc_now.handlers[sig as usize]
+                                    > SIG_IGN =>
+                            {
+                                finish_ready(idx);
+                                let proc = &mut *core::ptr::addr_of_mut!(
+                                    PROCESSES[idx]
+                                );
+                                proc.context.rax = (-EINTR) as u64;
+                                proc.state = ProcState::Runnable;
+                            }
+                            Some(_) => {
+                                proc.context.rax = (-EINTR) as u64;
+                                proc.state = ProcState::Runnable;
+                            }
+                            None => proc.state = ProcState::Waiting,
+                        }
+                    }
+                }
+                true
+            }
+            SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 => {
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.state = ProcState::Runnable;
+                let result = if event == SYS_EPOLL_CREATE {
+                    if saved.rdi as i32 <= 0 {
+                        -EINVAL
+                    } else {
+                        let state =
+                            &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+                        do_epoll_create(state, false)
+                    }
+                } else if saved.rdi & !O_CLOEXEC != 0 {
+                    -EINVAL
+                } else {
+                    let state = &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+                    do_epoll_create(state, saved.rdi & O_CLOEXEC != 0)
+                };
+                proc.context.rax = result as u64;
+                true
+            }
+            SYS_EPOLL_CTL => {
+                // Copy the event in first for ADD/MOD, so a bad
+                // event pointer is -EFAULT before either
+                // descriptor is checked, as on Linux.
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.state = ProcState::Runnable;
+                let mut event_arg: Option<(u32, u64)> = None;
+                if saved.rsi == EPOLL_CTL_ADD || saved.rsi == EPOLL_CTL_MOD {
+                    let mut raw = [0u8; 12];
+                    if !read_user_bytes(saved.r10, &mut raw) {
+                        proc.context.rax = (-EFAULT) as u64;
+                        return true;
+                    }
+                    event_arg = Some((
+                        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+                        u64::from_le_bytes([
+                            raw[4], raw[5], raw[6], raw[7], raw[8], raw[9],
+                            raw[10], raw[11],
+                        ]),
+                    ));
+                }
+                let state = &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+                let result = do_epoll_ctl(
+                    state,
+                    saved.rdi,
+                    saved.rsi,
+                    saved.rdx,
+                    event_arg,
+                );
+                proc.context.rax = result as u64;
+                true
+            }
+            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+                // The wait half of unit-027, with the same
+                // completion, interruption and parking rules
+                // as poll: SA_RESTART never restarts epoll_wait,
+                // and epoll_pwait swaps the signal mask
+                // atomically for the wait.
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.state = ProcState::Runnable;
+                let mut new_mask: Option<u64> = None;
+                if event == SYS_EPOLL_PWAIT && saved.r8 != 0 {
+                    if saved.r9 != 8 {
+                        proc.context.rax = (-EINVAL) as u64;
+                        return true;
+                    }
+                    let mut bytes = [0u8; 8];
+                    if !read_user_bytes(saved.r8, &mut bytes) {
+                        proc.context.rax = (-EFAULT) as u64;
+                        return true;
+                    }
+                    new_mask = Some(u64::from_le_bytes(bytes));
+                }
+                let inst = {
+                    let state = &*core::ptr::addr_of!(SYSCALL_STATE);
+                    match epoll_wait_instance(
+                        state,
+                        saved.rdi,
+                        saved.rdx as i32 as i64,
+                    ) {
+                        Ok(inst) => inst,
+                        Err(err) => {
+                            proc.context.rax = err as u64;
+                            return true;
+                        }
+                    }
+                };
+                let timeout_ms = saved.r10 as i32;
+                let timeout_ns: Option<u64> = if timeout_ms < 0 {
+                    None
+                } else {
+                    Some(timeout_ms as u64 * 1_000_000)
+                };
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.pending_ready = true;
+                proc.ready_is_select = false;
+                proc.ready_is_epoll = true;
+                proc.ready_epoll_inst = inst;
+                proc.ready_maxevents = saved.rdx as usize;
+                proc.ready_nfds = 0;
+                proc.ready_ptr = saved.rsi;
+                proc.ready_set_ptrs = [0; 3];
+                proc.ready_bad_high = false;
+                proc.ready_has_deadline = timeout_ns.is_some();
+                proc.ready_deadline =
+                    timeout_ns.map_or(0, deadline_after_ns);
+                proc.ready_timeout_ptr = 0;
+                proc.ready_timeout_is_timeval = false;
                 proc.ready_original_ns = timeout_ns.unwrap_or(0);
                 proc.ready_mask_swapped = new_mask.is_some();
                 proc.ready_saved_mask = proc.blocked;
@@ -12991,6 +13950,703 @@ fn readiness_check() -> bool {
     }
 }
 
+
+/// Unit-027 epoll program: a ring-3 program that checks a
+/// blocking epoll_wait waking on a child's write with the
+/// registered data value, an instance shared across fork (the
+/// child registers and writes, the parent's wait completes),
+/// -EINTR from a SA_RESTART handler, epoll_pwait's atomic
+/// signal-mask swap and restore, and exact timeout and
+/// validation results. The same program passes unchanged on
+/// host Linux. Each mismatch exits with its own code
+/// (210-240). Its data segment sits at 0x404000 with an 8 KiB
+/// BSS; the handler flag lives in that BSS.
+const EPOLL_CODE: &[u8] = &[
+    0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0x57, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45,
+    0x31, 0xc0, 0x41, 0x56, 0x45, 0x31, 0xc9, 0xb8, 0x16, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xd6, 0x41, 0x55, 0x41, 0x54, 0x55, 0x53, 0x48, 0x81, 0xec,
+    0xa8, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x7c, 0x24, 0x34, 0x0f, 0x05, 0x41,
+    0xbe, 0xd2, 0x00, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x0f, 0x85, 0x1a, 0x06,
+    0x00, 0x00, 0x48, 0x89, 0xc2, 0xbf, 0x00, 0x00, 0x08, 0x00, 0xb8, 0x23,
+    0x01, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x41, 0xbe, 0xd3, 0x00,
+    0x00, 0x00, 0x48, 0x89, 0xc5, 0x48, 0x83, 0xf8, 0x02, 0x0f, 0x8e, 0xf5,
+    0x05, 0x00, 0x00, 0xbb, 0x01, 0x00, 0x00, 0x00, 0xc7, 0x44, 0x24, 0x44,
+    0x01, 0x00, 0x00, 0x00, 0x48, 0x63, 0x54, 0x24, 0x34, 0x48, 0x89, 0xef,
+    0x4c, 0x8d, 0x54, 0x24, 0x44, 0xb8, 0xe9, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xde, 0x48, 0xc7, 0x44, 0x24, 0x48, 0xa1, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    0x48, 0x89, 0xc2, 0x48, 0x85, 0xc0, 0x0f, 0x85, 0xdc, 0x05, 0x00, 0x00,
+    0x45, 0x31, 0xd2, 0xb8, 0x39, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd7, 0x48,
+    0x89, 0xd6, 0x0f, 0x05, 0x49, 0x89, 0xc4, 0x48, 0x85, 0xc0, 0x0f, 0x88,
+    0xc8, 0x05, 0x00, 0x00, 0x75, 0x22, 0x48, 0x63, 0x7c, 0x24, 0x38, 0xbe,
+    0xf0, 0x17, 0x40, 0x00, 0x48, 0x89, 0xd8, 0x48, 0x89, 0xda, 0x0f, 0x05,
+    0xb8, 0xe7, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xe6, 0x4c,
+    0x89, 0xe2, 0x0f, 0x05, 0x48, 0x8d, 0x5c, 0x24, 0x70, 0x49, 0x83, 0xca,
+    0xff, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe8, 0x00, 0x00, 0x00,
+    0xba, 0x04, 0x00, 0x00, 0x00, 0x48, 0x89, 0xef, 0x48, 0x89, 0xde, 0x0f,
+    0x05, 0x49, 0x89, 0xc6, 0x48, 0x83, 0xf8, 0x01, 0x0f, 0x85, 0x66, 0x05,
+    0x00, 0x00, 0x83, 0x7c, 0x24, 0x70, 0x01, 0x0f, 0x85, 0x5b, 0x05, 0x00,
+    0x00, 0x48, 0x81, 0x7c, 0x24, 0x74, 0xa1, 0x00, 0x00, 0x00, 0x0f, 0x85,
+    0x4c, 0x05, 0x00, 0x00, 0x31, 0xc0, 0x48, 0x8d, 0x6c, 0x24, 0x14, 0x45,
+    0x31, 0xed, 0x45, 0x31, 0xd2, 0x89, 0x44, 0x24, 0x14, 0x4c, 0x89, 0xe7,
+    0xb8, 0x3d, 0x00, 0x00, 0x00, 0x48, 0x89, 0xee, 0x4c, 0x89, 0xea, 0x0f,
+    0x05, 0x49, 0x39, 0xc4, 0x0f, 0x85, 0x3a, 0x05, 0x00, 0x00, 0x83, 0x7c,
+    0x24, 0x14, 0x00, 0x0f, 0x85, 0x2f, 0x05, 0x00, 0x00, 0x4c, 0x8d, 0x64,
+    0x24, 0x13, 0xc6, 0x44, 0x24, 0x13, 0x00, 0x4c, 0x89, 0xe8, 0x4c, 0x89,
+    0xf2, 0x48, 0x63, 0x7c, 0x24, 0x34, 0x4c, 0x89, 0xe6, 0x0f, 0x05, 0x48,
+    0x83, 0xe8, 0x01, 0x41, 0xbe, 0xd8, 0x00, 0x00, 0x00, 0x0f, 0x85, 0xd5,
+    0x04, 0x00, 0x00, 0x80, 0x7c, 0x24, 0x13, 0x78, 0x0f, 0x85, 0xca, 0x04,
+    0x00, 0x00, 0xbf, 0xf8, 0x17, 0x40, 0x00, 0xe8, 0xe8, 0x05, 0x00, 0x00,
+    0x48, 0x8d, 0x7c, 0x24, 0x3c, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0xb8, 0x16, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xee, 0x4c, 0x89,
+    0xea, 0x0f, 0x05, 0x48, 0x89, 0xc2, 0x48, 0x85, 0xc0, 0x0f, 0x85, 0xd9,
+    0x04, 0x00, 0x00, 0xb8, 0x23, 0x01, 0x00, 0x00, 0x48, 0x89, 0xd7, 0x48,
+    0x89, 0xd6, 0x0f, 0x05, 0x49, 0x89, 0xc5, 0x48, 0x83, 0xf8, 0x02, 0x0f,
+    0x8e, 0xc7, 0x04, 0x00, 0x00, 0xb8, 0x39, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    0x49, 0x89, 0xc6, 0x48, 0x85, 0xc0, 0x0f, 0x88, 0xbc, 0x04, 0x00, 0x00,
+    0x75, 0x70, 0xc7, 0x44, 0x24, 0x50, 0x01, 0x00, 0x00, 0x00, 0x48, 0x63,
+    0x54, 0x24, 0x3c, 0x4c, 0x8d, 0x54, 0x24, 0x50, 0x4c, 0x89, 0xef, 0x48,
+    0xc7, 0x44, 0x24, 0x54, 0xb2, 0x00, 0x00, 0x00, 0xb8, 0xe9, 0x00, 0x00,
+    0x00, 0xbe, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x74,
+    0x15, 0x45, 0x31, 0xd2, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x03, 0x00,
+    0x00, 0x00, 0x4c, 0x89, 0xf6, 0x4c, 0x89, 0xf2, 0x0f, 0x05, 0xb8, 0x01,
+    0x00, 0x00, 0x00, 0x48, 0x63, 0x7c, 0x24, 0x40, 0x45, 0x31, 0xd2, 0x45,
+    0x31, 0xc0, 0x45, 0x31, 0xc9, 0xbe, 0xf2, 0x17, 0x40, 0x00, 0x48, 0x89,
+    0xc2, 0x0f, 0x05, 0x31, 0xd2, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xd7, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x41, 0xba, 0x88, 0x13, 0x00, 0x00,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0x4c, 0x89, 0xef, 0xb8, 0xe8, 0x00,
+    0x00, 0x00, 0xba, 0x04, 0x00, 0x00, 0x00, 0x48, 0x89, 0xde, 0x0f, 0x05,
+    0x49, 0x89, 0xc7, 0x48, 0x83, 0xf8, 0x01, 0x0f, 0x85, 0x07, 0x04, 0x00,
+    0x00, 0x83, 0x7c, 0x24, 0x70, 0x01, 0x0f, 0x85, 0xfc, 0x03, 0x00, 0x00,
+    0x48, 0x81, 0x7c, 0x24, 0x74, 0xb2, 0x00, 0x00, 0x00, 0x0f, 0x85, 0xed,
+    0x03, 0x00, 0x00, 0x31, 0xc0, 0x45, 0x31, 0xd2, 0x31, 0xd2, 0x4c, 0x89,
+    0xf7, 0x89, 0x44, 0x24, 0x14, 0x48, 0x89, 0xee, 0xb8, 0x3d, 0x00, 0x00,
+    0x00, 0x0f, 0x05, 0x49, 0x39, 0xc6, 0x0f, 0x85, 0xec, 0x03, 0x00, 0x00,
+    0x83, 0x7c, 0x24, 0x14, 0x00, 0x0f, 0x85, 0xe1, 0x03, 0x00, 0x00, 0xbf,
+    0x20, 0x18, 0x40, 0x00, 0x45, 0x31, 0xf6, 0xe8, 0xa4, 0x04, 0x00, 0x00,
+    0x4c, 0x89, 0x74, 0x24, 0x68, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0x48,
+    0xc7, 0x44, 0x24, 0x50, 0xc0, 0x17, 0x40, 0x00, 0x48, 0x8d, 0x74, 0x24,
+    0x50, 0x41, 0xba, 0x08, 0x00, 0x00, 0x00, 0x31, 0xd2, 0x48, 0xc7, 0x44,
+    0x24, 0x58, 0x00, 0x00, 0x00, 0x14, 0xb8, 0x0d, 0x00, 0x00, 0x00, 0xbf,
+    0x0a, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x44, 0x24, 0x60, 0xe0, 0x17, 0x40,
+    0x00, 0x0f, 0x05, 0x49, 0x89, 0xc6, 0x48, 0x85, 0xc0, 0x0f, 0x85, 0x99,
+    0x03, 0x00, 0x00, 0x48, 0x63, 0x7c, 0x24, 0x3c, 0x45, 0x31, 0xd2, 0x4c,
+    0x89, 0xe6, 0x4c, 0x89, 0xfa, 0x0f, 0x05, 0x48, 0x83, 0xe8, 0x01, 0x0f,
+    0x85, 0x77, 0x03, 0x00, 0x00, 0x45, 0x31, 0xdb, 0xb8, 0x39, 0x00, 0x00,
+    0x00, 0x4c, 0x89, 0xf7, 0x4c, 0x89, 0xf6, 0x44, 0x89, 0x1d, 0xaa, 0x2d,
+    0x00, 0x00, 0x4c, 0x89, 0xf2, 0x0f, 0x05, 0x48, 0x89, 0x44, 0x24, 0x08,
+    0x48, 0x89, 0xc7, 0x48, 0x89, 0xc6, 0x48, 0x85, 0xc0, 0x0f, 0x88, 0x61,
+    0x03, 0x00, 0x00, 0x75, 0x51, 0xb8, 0x6e, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xfa, 0x0f, 0x05, 0x48, 0x89, 0x04, 0x24, 0x41, 0xbc, 0xc8, 0x00, 0x00,
+    0x00, 0x41, 0xbf, 0x3e, 0x00, 0x00, 0x00, 0x41, 0xbe, 0x0a, 0x00, 0x00,
+    0x00, 0x48, 0x8b, 0x3c, 0x24, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0x31, 0xd2, 0x4c, 0x89, 0xf8, 0x4c, 0x89, 0xf6, 0x0f, 0x05,
+    0xb8, 0x18, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd7, 0x48, 0x89, 0xd6, 0x0f,
+    0x05, 0x41, 0x83, 0xec, 0x01, 0x75, 0xd6, 0xb8, 0xe7, 0x00, 0x00, 0x00,
+    0x0f, 0x05, 0x41, 0xba, 0x88, 0x13, 0x00, 0x00, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0x4c, 0x89, 0xef, 0xb8, 0xe8, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xde, 0xba, 0x04, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc,
+    0x0f, 0x85, 0xde, 0x02, 0x00, 0x00, 0x8b, 0x05, 0x10, 0x2d, 0x00, 0x00,
+    0x85, 0xc0, 0x0f, 0x8e, 0xd0, 0x02, 0x00, 0x00, 0x31, 0xff, 0x45, 0x31,
+    0xe4, 0x45, 0x31, 0xd2, 0xb8, 0x3d, 0x00, 0x00, 0x00, 0x89, 0x7c, 0x24,
+    0x14, 0x48, 0x89, 0xee, 0x48, 0x8b, 0x7c, 0x24, 0x08, 0x4c, 0x89, 0xe2,
+    0x0f, 0x05, 0x48, 0x39, 0xc7, 0x0f, 0x85, 0xb9, 0x02, 0x00, 0x00, 0x44,
+    0x8b, 0x74, 0x24, 0x14, 0x45, 0x85, 0xf6, 0x0f, 0x85, 0xab, 0x02, 0x00,
+    0x00, 0xbf, 0x50, 0x18, 0x40, 0x00, 0x4c, 0x8d, 0x7c, 0x24, 0x18, 0xbd,
+    0x0e, 0x00, 0x00, 0x00, 0xe8, 0x3f, 0x03, 0x00, 0x00, 0x31, 0xf6, 0x41,
+    0xba, 0x08, 0x00, 0x00, 0x00, 0x45, 0x31, 0xc0, 0x48, 0x89, 0x74, 0x24,
+    0x20, 0x45, 0x31, 0xc9, 0x48, 0x89, 0xe8, 0x4c, 0x89, 0xe7, 0x48, 0x89,
+    0x74, 0x24, 0x28, 0x4c, 0x89, 0xe2, 0x4c, 0x89, 0xfe, 0x48, 0xc7, 0x44,
+    0x24, 0x18, 0x00, 0x02, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x89, 0xc2, 0x48,
+    0x85, 0xc0, 0x0f, 0x85, 0x72, 0x02, 0x00, 0x00, 0x31, 0xc9, 0x45, 0x31,
+    0xd2, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd7, 0x89, 0x0d, 0x71,
+    0x2c, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0xbe, 0x0a, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xc7, 0xb8, 0x3e, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x49,
+    0x89, 0xc4, 0x48, 0x85, 0xc0, 0x0f, 0x85, 0x34, 0x02, 0x00, 0x00, 0x49,
+    0x83, 0xca, 0xff, 0x4c, 0x8d, 0x44, 0x24, 0x20, 0x4c, 0x89, 0xef, 0x48,
+    0x89, 0xde, 0x41, 0xb9, 0x08, 0x00, 0x00, 0x00, 0xb8, 0x19, 0x01, 0x00,
+    0x00, 0xba, 0x04, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc,
+    0x0f, 0x85, 0x40, 0x02, 0x00, 0x00, 0x8b, 0x05, 0x20, 0x2c, 0x00, 0x00,
+    0x83, 0xe8, 0x01, 0x0f, 0x85, 0x31, 0x02, 0x00, 0x00, 0x31, 0xc0, 0x48,
+    0x8d, 0x54, 0x24, 0x28, 0x41, 0xba, 0x08, 0x00, 0x00, 0x00, 0x45, 0x31,
+    0xc0, 0x48, 0x89, 0x44, 0x24, 0x28, 0x45, 0x31, 0xc9, 0xbf, 0x02, 0x00,
+    0x00, 0x00, 0x48, 0x89, 0xe8, 0x4c, 0x89, 0xe6, 0x0f, 0x05, 0x48, 0x85,
+    0xc0, 0x0f, 0x85, 0xf8, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x44, 0x24, 0x28,
+    0x48, 0x23, 0x44, 0x24, 0x18, 0x0f, 0x84, 0xdd, 0x01, 0x00, 0x00, 0x41,
+    0xbc, 0x01, 0x00, 0x00, 0x00, 0xb8, 0x0e, 0x00, 0x00, 0x00, 0x31, 0xd2,
+    0x4c, 0x89, 0xfe, 0x4c, 0x89, 0xe7, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x0f,
+    0x85, 0xb4, 0x01, 0x00, 0x00, 0xbf, 0x80, 0x18, 0x40, 0x00, 0xbd, 0xe8,
+    0x00, 0x00, 0x00, 0xe8, 0x2c, 0x02, 0x00, 0x00, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0x48, 0x89, 0xe8, 0x41, 0xba, 0x1e, 0x00, 0x00, 0x00, 0x4c,
+    0x89, 0xef, 0x48, 0x89, 0xde, 0xba, 0x04, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    0x49, 0x89, 0xc7, 0x48, 0x85, 0xc0, 0x0f, 0x85, 0xf6, 0x01, 0x00, 0x00,
+    0x45, 0x31, 0xd2, 0x48, 0x89, 0xe8, 0x4c, 0x89, 0xfa, 0x0f, 0x05, 0x48,
+    0x83, 0xf8, 0xea, 0x0f, 0x85, 0xd6, 0x01, 0x00, 0x00, 0xbf, 0xe7, 0x03,
+    0x00, 0x00, 0x48, 0x89, 0xe8, 0x4c, 0x89, 0xe2, 0x0f, 0x05, 0x48, 0x83,
+    0xf8, 0xf7, 0x0f, 0x85, 0xb4, 0x01, 0x00, 0x00, 0x48, 0x63, 0x7c, 0x24,
+    0x3c, 0x48, 0x89, 0xe8, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xea, 0x0f, 0x85,
+    0x95, 0x01, 0x00, 0x00, 0x48, 0x63, 0x54, 0x24, 0x3c, 0xb8, 0xe9, 0x00,
+    0x00, 0x00, 0x4c, 0x89, 0xef, 0x4c, 0x89, 0xe6, 0x0f, 0x05, 0x48, 0x83,
+    0xf8, 0xf2, 0x0f, 0x85, 0x6e, 0x01, 0x00, 0x00, 0x4c, 0x8d, 0x44, 0x24,
+    0x20, 0xb8, 0x19, 0x01, 0x00, 0x00, 0x48, 0x89, 0xde, 0x4c, 0x89, 0xe2,
+    0x41, 0xb9, 0x04, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xea,
+    0x0f, 0x85, 0x41, 0x01, 0x00, 0x00, 0x48, 0x63, 0x7c, 0x24, 0x40, 0x45,
+    0x31, 0xc0, 0x45, 0x31, 0xc9, 0xbe, 0xf4, 0x17, 0x40, 0x00, 0x4c, 0x89,
+    0xe0, 0x0f, 0x05, 0x48, 0x89, 0xe8, 0x4c, 0x89, 0xef, 0x4c, 0x89, 0xfe,
+    0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf2, 0x0f, 0x85, 0x0c, 0x01, 0x00, 0x00,
+    0x48, 0x89, 0xe8, 0x48, 0x89, 0xde, 0xba, 0x04, 0x00, 0x00, 0x00, 0x0f,
+    0x05, 0x48, 0x83, 0xe8, 0x01, 0x0f, 0x85, 0xea, 0x00, 0x00, 0x00, 0x48,
+    0x81, 0x7c, 0x24, 0x74, 0xb2, 0x00, 0x00, 0x00, 0x0f, 0x85, 0xdb, 0x00,
+    0x00, 0x00, 0xbf, 0xa8, 0x18, 0x40, 0x00, 0xe8, 0x2c, 0x01, 0x00, 0x00,
+    0x0f, 0x1f, 0x40, 0x00, 0x31, 0xd2, 0x49, 0x63, 0xfe, 0x45, 0x31, 0xd2,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x48,
+    0x89, 0xd6, 0x0f, 0x05, 0x41, 0xbe, 0xd6, 0x00, 0x00, 0x00, 0xeb, 0xe0,
+    0x41, 0xbe, 0xd4, 0x00, 0x00, 0x00, 0xeb, 0xd8, 0x41, 0xbe, 0xd5, 0x00,
+    0x00, 0x00, 0xeb, 0xd0, 0x41, 0xbe, 0xd7, 0x00, 0x00, 0x00, 0xeb, 0xc8,
+    0x41, 0xbe, 0xdc, 0x00, 0x00, 0x00, 0xeb, 0xc0, 0x41, 0xbe, 0xd9, 0x00,
+    0x00, 0x00, 0xeb, 0xb8, 0x41, 0xbe, 0xda, 0x00, 0x00, 0x00, 0xeb, 0xb0,
+    0x41, 0xbe, 0xdb, 0x00, 0x00, 0x00, 0xeb, 0xa8, 0x41, 0xbe, 0xdd, 0x00,
+    0x00, 0x00, 0xeb, 0xa0, 0x41, 0xbe, 0xdf, 0x00, 0x00, 0x00, 0xeb, 0x98,
+    0x41, 0xbe, 0xde, 0x00, 0x00, 0x00, 0xeb, 0x90, 0x41, 0xbe, 0xe1, 0x00,
+    0x00, 0x00, 0xeb, 0x88, 0x41, 0xbe, 0xe0, 0x00, 0x00, 0x00, 0xeb, 0x80,
+    0x41, 0xbe, 0xe2, 0x00, 0x00, 0x00, 0xe9, 0x75, 0xff, 0xff, 0xff, 0x41,
+    0xbe, 0xe4, 0x00, 0x00, 0x00, 0xe9, 0x6a, 0xff, 0xff, 0xff, 0x41, 0xbe,
+    0xe3, 0x00, 0x00, 0x00, 0xe9, 0x5f, 0xff, 0xff, 0xff, 0x41, 0xbe, 0xe8,
+    0x00, 0x00, 0x00, 0xe9, 0x54, 0xff, 0xff, 0xff, 0x41, 0xbe, 0xe7, 0x00,
+    0x00, 0x00, 0xe9, 0x49, 0xff, 0xff, 0xff, 0x41, 0xbe, 0xe6, 0x00, 0x00,
+    0x00, 0xe9, 0x3e, 0xff, 0xff, 0xff, 0x41, 0xbe, 0xe5, 0x00, 0x00, 0x00,
+    0xe9, 0x33, 0xff, 0xff, 0xff, 0x41, 0xbe, 0xf0, 0x00, 0x00, 0x00, 0xe9,
+    0x28, 0xff, 0xff, 0xff, 0x41, 0xbe, 0xef, 0x00, 0x00, 0x00, 0xe9, 0x1d,
+    0xff, 0xff, 0xff, 0x41, 0xbe, 0xee, 0x00, 0x00, 0x00, 0xe9, 0x12, 0xff,
+    0xff, 0xff, 0x41, 0xbe, 0xed, 0x00, 0x00, 0x00, 0xe9, 0x07, 0xff, 0xff,
+    0xff, 0x41, 0xbe, 0xec, 0x00, 0x00, 0x00, 0xe9, 0xfc, 0xfe, 0xff, 0xff,
+    0x41, 0xbe, 0xeb, 0x00, 0x00, 0x00, 0xe9, 0xf1, 0xfe, 0xff, 0xff, 0x41,
+    0xbe, 0xea, 0x00, 0x00, 0x00, 0xe9, 0xe6, 0xfe, 0xff, 0xff, 0x41, 0xbe,
+    0xe9, 0x00, 0x00, 0x00, 0xe9, 0xdb, 0xfe, 0xff, 0xff, 0x0f, 0x1f, 0x00,
+    0x80, 0x3f, 0x00, 0x48, 0x89, 0xfe, 0x74, 0x2d, 0xb8, 0x01, 0x00, 0x00,
+    0x00, 0x0f, 0x1f, 0x00, 0x48, 0x89, 0xc2, 0x48, 0x83, 0xc0, 0x01, 0x80,
+    0x7c, 0x06, 0xff, 0x00, 0x75, 0xf2, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x48,
+    0x63, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0x48,
+    0x89, 0xc7, 0x0f, 0x05, 0xc3, 0x31, 0xd2, 0xeb, 0xe5, 0x0f, 0x1f, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0xf3, 0x0f, 0x1e, 0xfa, 0x8b, 0x05, 0x36, 0x29,
+    0x00, 0x00, 0x83, 0xc0, 0x01, 0x89, 0x05, 0x2d, 0x29, 0x00, 0x00, 0xc3,
+    0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90,
+    0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f,
+    0x05, 0x0f, 0x0b, 0x00, 0x78, 0x00, 0x79, 0x00, 0x7a, 0x00, 0x00, 0x00,
+    0x46, 0x65, 0x72, 0x72, 0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x65, 0x70,
+    0x6f, 0x6c, 0x6c, 0x20, 0x62, 0x6c, 0x6f, 0x63, 0x6b, 0x69, 0x6e, 0x67,
+    0x20, 0x77, 0x61, 0x6b, 0x65, 0x20, 0x4f, 0x4b, 0x0a, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x46, 0x65, 0x72, 0x72, 0x75, 0x6d, 0x4f, 0x53,
+    0x3a, 0x20, 0x65, 0x70, 0x6f, 0x6c, 0x6c, 0x20, 0x66, 0x6f, 0x72, 0x6b,
+    0x20, 0x73, 0x68, 0x61, 0x72, 0x65, 0x64, 0x20, 0x69, 0x6e, 0x73, 0x74,
+    0x61, 0x6e, 0x63, 0x65, 0x20, 0x4f, 0x4b, 0x0a, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x46, 0x65, 0x72, 0x72, 0x75, 0x6d, 0x4f, 0x53,
+    0x3a, 0x20, 0x65, 0x70, 0x6f, 0x6c, 0x6c, 0x20, 0x73, 0x69, 0x67, 0x6e,
+    0x61, 0x6c, 0x20, 0x45, 0x49, 0x4e, 0x54, 0x52, 0x20, 0x72, 0x65, 0x73,
+    0x74, 0x61, 0x72, 0x74, 0x20, 0x4f, 0x4b, 0x0a, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x46, 0x65, 0x72, 0x72, 0x75, 0x6d, 0x4f, 0x53,
+    0x3a, 0x20, 0x65, 0x70, 0x6f, 0x6c, 0x6c, 0x20, 0x70, 0x77, 0x61, 0x69,
+    0x74, 0x20, 0x73, 0x69, 0x67, 0x6d, 0x61, 0x73, 0x6b, 0x20, 0x45, 0x49,
+    0x4e, 0x54, 0x52, 0x20, 0x4f, 0x4b, 0x0a, 0x00, 0x46, 0x65, 0x72, 0x72,
+    0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x65, 0x70, 0x6f, 0x6c, 0x6c, 0x20,
+    0x74, 0x69, 0x6d, 0x65, 0x6f, 0x75, 0x74, 0x20, 0x76, 0x61, 0x6c, 0x69,
+    0x64, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x20, 0x4f, 0x4b, 0x0a, 0x00,
+];
+
+/// Unit-027 check: epoll (epoll_create, epoll_create1,
+/// epoll_ctl, epoll_wait, epoll_pwait). The direct dispatch
+/// is checked first: creation flags and descriptor shape,
+/// exact ctl errors, level-triggered, edge-triggered (quiet
+/// until a new write) and one-shot delivery with re-arm by
+/// MOD, DEL, wait validation and timeouts, EPOLLHUP/EPOLLERR
+/// reported unasked, stdin/stdout interests, nesting with
+/// -ELOOP on a loop and past the depth of five, EPOLLEXCLUSIVE
+/// claiming an edge for one instance, maxevents truncation
+/// keeping the rest deliverable, and a dup keeping an
+/// interest alive after the registered number closes. Then
+/// the ring-3 program runs as pid 1 for blocking, fork
+/// sharing, -EINTR and the pwait mask swap. Every expectation
+/// was verified against the host Linux kernel first.
+fn epoll_check() -> bool {
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !($cond) {
+                serial_write($msg);
+                return false;
+            }
+        };
+    }
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct EpollEvent {
+        events: u32,
+        data: u64,
+    }
+    fn ctl(ep: i64, op: u64, fd: i64, events: u32, data: u64) -> i64 {
+        let event = EpollEvent { events, data };
+        syscall(
+            SYS_EPOLL_CTL,
+            [ep as u64, op, fd as u64, core::ptr::addr_of!(event) as u64, 0, 0],
+        )
+    }
+    fn wait(ep: i64, maxevents: i64, timeout_ms: i64) -> (i64, [EpollEvent; 4]) {
+        let mut out = [EpollEvent { events: 0, data: 0 }; 4];
+        let n = syscall(
+            SYS_EPOLL_WAIT,
+            [
+                ep as u64,
+                out.as_mut_ptr() as u64,
+                maxevents as u64,
+                timeout_ms as u64,
+                0,
+                0,
+            ],
+        );
+        (n, out)
+    }
+    fn now_ms() -> i64 {
+        let mut ts = [0i64; 2];
+        if sys(SYS_CLOCK_GETTIME, 1, ts.as_mut_ptr() as u64, 0) != 0 {
+            return -1;
+        }
+        ts[0] * 1000 + ts[1] / 1_000_000
+    }
+    fn pipe_pair() -> Option<(i64, i64)> {
+        let mut fds = [0i32; 2];
+        if sys(SYS_PIPE, fds.as_mut_ptr() as u64, 0, 0) != 0 {
+            return None;
+        }
+        Some((i64::from(fds[0]), i64::from(fds[1])))
+    }
+    fn close(fd: i64) -> bool {
+        sys(SYS_CLOSE, fd as u64, 0, 0) == 0
+    }
+    fn write_byte(fd: i64, byte: u8) -> bool {
+        sys(SYS_WRITE, fd as u64, core::ptr::addr_of!(byte) as u64, 1) == 1
+    }
+    fn drain(fd: i64, count: usize) -> bool {
+        let mut buf = [0u8; 16];
+        sys(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, count as u64)
+            == count as i64
+    }
+
+    // Creation and descriptor shape.
+    check!(
+        syscall(SYS_EPOLL_CREATE1, [0x1234, 0, 0, 0, 0, 0]) == -EINVAL,
+        "FerrumOS: epoll_create1 flags mismatch\n"
+    );
+    check!(
+        syscall(SYS_EPOLL_CREATE, [0, 0, 0, 0, 0, 0]) == -EINVAL,
+        "FerrumOS: epoll_create size mismatch\n"
+    );
+    let ep = syscall(SYS_EPOLL_CREATE1, [O_CLOEXEC, 0, 0, 0, 0, 0]);
+    check!(ep >= 3, "FerrumOS: epoll_create1 failed\n");
+    check!(
+        sys(SYS_FCNTL, ep as u64, 1, 0) == 1,
+        "FerrumOS: epoll cloexec mismatch\n"
+    );
+    check!(
+        sys(SYS_FCNTL, ep as u64, 3, 0) == O_RDWR as i64,
+        "FerrumOS: epoll getfl mismatch\n"
+    );
+    let mut stat = [0u8; 144];
+    check!(
+        sys(SYS_FSTAT, ep as u64, stat.as_mut_ptr() as u64, 0) == 0
+            && u32::from_le_bytes([stat[24], stat[25], stat[26], stat[27]])
+                == 0o600,
+        "FerrumOS: epoll fstat mismatch\n"
+    );
+    let mut byte = 0u8;
+    check!(
+        sys(SYS_READ, ep as u64, core::ptr::addr_of_mut!(byte) as u64, 1)
+            == -EINVAL
+            && sys(SYS_WRITE, ep as u64, b"x".as_ptr() as u64, 1) == -EINVAL
+            && sys(SYS_LSEEK, ep as u64, 0, 0) == 0,
+        "FerrumOS: epoll read write lseek mismatch\n"
+    );
+
+    let Some((pipe_r, pipe_w)) = pipe_pair() else {
+        serial_write("FerrumOS: epoll pipe failed\n");
+        return false;
+    };
+    let file_fd = sys(
+        SYS_OPEN,
+        c"/epoll.txt".as_ptr() as u64,
+        O_RDWR | O_CREAT | O_TRUNC,
+        0o644,
+    );
+    check!(file_fd >= 3, "FerrumOS: epoll open failed\n");
+
+    // Exact ctl errors, in Linux's order.
+    check!(ctl(999, EPOLL_CTL_ADD, pipe_r, EPOLLIN, 0) == -EBADF,
+        "FerrumOS: epoll ctl bad epfd mismatch\n");
+    check!(ctl(ep, EPOLL_CTL_ADD, 999, EPOLLIN, 0) == -EBADF,
+        "FerrumOS: epoll ctl bad fd mismatch\n");
+    check!(ctl(pipe_r, EPOLL_CTL_ADD, pipe_r, EPOLLIN, 0) == -EINVAL,
+        "FerrumOS: epoll ctl not epoll mismatch\n");
+    check!(ctl(ep, EPOLL_CTL_ADD, ep, EPOLLIN, 0) == -EINVAL,
+        "FerrumOS: epoll ctl self mismatch\n");
+    check!(ctl(ep, 99, pipe_r, EPOLLIN, 0) == -EINVAL,
+        "FerrumOS: epoll ctl bad op mismatch\n");
+    check!(ctl(ep, EPOLL_CTL_ADD, file_fd, EPOLLIN, 0) == -EPERM,
+        "FerrumOS: epoll ctl regular file mismatch\n");
+    check!(
+        syscall(SYS_EPOLL_CTL, [ep as u64, EPOLL_CTL_ADD, pipe_r as u64, 0, 0, 0])
+            == -EFAULT,
+        "FerrumOS: epoll ctl null event mismatch\n"
+    );
+    check!(ctl(ep, EPOLL_CTL_ADD, pipe_r, EPOLLIN, 0x1111) == 0,
+        "FerrumOS: epoll ctl add failed\n");
+    check!(ctl(ep, EPOLL_CTL_ADD, pipe_r, EPOLLIN, 0) == -EEXIST,
+        "FerrumOS: epoll ctl EEXIST mismatch\n");
+    check!(
+        ctl(ep, EPOLL_CTL_ADD, pipe_w, EPOLLIN | EPOLLEXCLUSIVE | EPOLLONESHOT, 0)
+            == -EINVAL,
+        "FerrumOS: epoll ctl exclusive oneshot mismatch\n"
+    );
+    check!(
+        ctl(ep, EPOLL_CTL_MOD, pipe_r, EPOLLIN | EPOLLEXCLUSIVE, 0) == -EINVAL,
+        "FerrumOS: epoll ctl mod exclusive mismatch\n"
+    );
+    check!(close(file_fd), "FerrumOS: epoll close file failed\n");
+    serial_write("FerrumOS: epoll create ctl errors OK\n");
+
+    // Level-triggered: reported while data remains.
+    let (n, _) = wait(ep, 4, 0);
+    check!(n == 0, "FerrumOS: epoll empty wait mismatch\n");
+    check!(write_byte(pipe_w, b'x'), "FerrumOS: epoll write failed\n");
+    let (n, out) = wait(ep, 4, 0);
+    check!(
+        n == 1 && out[0].events == EPOLLIN && out[0].data == 0x1111,
+        "FerrumOS: epoll level first mismatch\n"
+    );
+    let (n, _) = wait(ep, 4, 0);
+    check!(n == 1, "FerrumOS: epoll level repeat mismatch\n");
+
+    // Edge-triggered: MOD re-arms, then quiet until a new
+    // write even though the pipe is undrained, as on Linux.
+    check!(
+        ctl(ep, EPOLL_CTL_MOD, pipe_r, EPOLLIN | EPOLLET, 0x2222) == 0,
+        "FerrumOS: epoll mod ET failed\n"
+    );
+    let (n, out) = wait(ep, 4, 0);
+    check!(n == 1 && out[0].data == 0x2222, "FerrumOS: epoll ET rearm mismatch\n");
+    let (n, _) = wait(ep, 4, 0);
+    check!(n == 0, "FerrumOS: epoll ET quiet mismatch\n");
+    check!(write_byte(pipe_w, b'y'), "FerrumOS: epoll ET write failed\n");
+    let (n, _) = wait(ep, 4, 0);
+    check!(n == 1, "FerrumOS: epoll ET new write mismatch\n");
+    check!(drain(pipe_r, 2), "FerrumOS: epoll drain failed\n");
+    let (n, _) = wait(ep, 4, 0);
+    check!(n == 0, "FerrumOS: epoll ET drained mismatch\n");
+
+    // One-shot: fires once, MOD re-arms it.
+    check!(
+        ctl(ep, EPOLL_CTL_MOD, pipe_r, EPOLLIN | EPOLLONESHOT, 0x3333) == 0,
+        "FerrumOS: epoll mod oneshot failed\n"
+    );
+    check!(write_byte(pipe_w, b'a'), "FerrumOS: epoll oneshot write failed\n");
+    let (n, out) = wait(ep, 4, 0);
+    check!(n == 1 && out[0].data == 0x3333, "FerrumOS: epoll oneshot first mismatch\n");
+    let (n, _) = wait(ep, 4, 0);
+    check!(n == 0, "FerrumOS: epoll oneshot latched mismatch\n");
+    check!(
+        ctl(ep, EPOLL_CTL_MOD, pipe_r, EPOLLIN | EPOLLONESHOT, 0x3333) == 0,
+        "FerrumOS: epoll oneshot rearm failed\n"
+    );
+    let (n, _) = wait(ep, 4, 0);
+    check!(n == 1, "FerrumOS: epoll oneshot rearmed mismatch\n");
+    check!(drain(pipe_r, 1), "FerrumOS: epoll oneshot drain failed\n");
+
+    // DEL removes the interest; MOD/DEL of a missing one is
+    // -ENOENT, and DEL ignores a null event.
+    check!(
+        syscall(SYS_EPOLL_CTL, [ep as u64, EPOLL_CTL_DEL, pipe_r as u64, 0, 0, 0])
+            == 0,
+        "FerrumOS: epoll del failed\n"
+    );
+    check!(write_byte(pipe_w, b'b'), "FerrumOS: epoll del write failed\n");
+    let (n, _) = wait(ep, 4, 0);
+    check!(n == 0, "FerrumOS: epoll del still reports mismatch\n");
+    check!(drain(pipe_r, 1), "FerrumOS: epoll del drain failed\n");
+    check!(ctl(ep, EPOLL_CTL_DEL, pipe_r, 0, 0) == -ENOENT,
+        "FerrumOS: epoll del ENOENT mismatch\n");
+    check!(ctl(ep, EPOLL_CTL_MOD, pipe_r, EPOLLIN, 0) == -ENOENT,
+        "FerrumOS: epoll mod ENOENT mismatch\n");
+    serial_write("FerrumOS: epoll level edge oneshot OK\n");
+
+    // Wait validation and timeout, with the edge preserved
+    // across a faulting result buffer.
+    check!(ctl(ep, EPOLL_CTL_ADD, pipe_r, EPOLLIN, 0x4444) == 0,
+        "FerrumOS: epoll re-add failed\n");
+    check!(wait(ep, 0, 0).0 == -EINVAL, "FerrumOS: epoll maxevents 0 mismatch\n");
+    check!(wait(ep, -1, 0).0 == -EINVAL, "FerrumOS: epoll maxevents -1 mismatch\n");
+    check!(
+        wait(ep, EPOLL_MAX_EVENTS + 1, 0).0 == -EINVAL,
+        "FerrumOS: epoll maxevents cap mismatch\n"
+    );
+    check!(wait(999, 1, 0).0 == -EBADF, "FerrumOS: epoll wait EBADF mismatch\n");
+    check!(wait(pipe_r, 1, 0).0 == -EINVAL,
+        "FerrumOS: epoll wait not epoll mismatch\n");
+    let mask: u64 = 0;
+    check!(
+        syscall(
+            SYS_EPOLL_PWAIT,
+            [ep as u64, 0, 1, 0, core::ptr::addr_of!(mask) as u64, 4],
+        ) == -EINVAL,
+        "FerrumOS: epoll pwait sigsetsize mismatch\n"
+    );
+    check!(
+        syscall(SYS_EPOLL_WAIT, [ep as u64, 0, 1, 0, 0, 0]) == 0,
+        "FerrumOS: epoll wait null empty mismatch\n"
+    );
+    let start = now_ms();
+    check!(wait(ep, 4, 30).0 == 0 && now_ms() - start >= 20,
+        "FerrumOS: epoll wait timeout mismatch\n");
+    check!(write_byte(pipe_w, b'c'), "FerrumOS: epoll validation write failed\n");
+    check!(
+        syscall(SYS_EPOLL_WAIT, [ep as u64, 0, 1, 0, 0, 0]) == -EFAULT,
+        "FerrumOS: epoll wait null ready mismatch\n"
+    );
+    let (n, out) = wait(ep, 4, 0);
+    check!(n == 1 && out[0].data == 0x4444,
+        "FerrumOS: epoll wait after EFAULT mismatch\n");
+    check!(drain(pipe_r, 1), "FerrumOS: epoll validation drain failed\n");
+
+    // EPOLLHUP unasked at EOF, then the interest is gone
+    // with the last reader.
+    check!(close(pipe_w), "FerrumOS: epoll close writer failed\n");
+    let (n, out) = wait(ep, 4, 0);
+    check!(n == 1 && out[0].events == EPOLLHUP,
+        "FerrumOS: epoll HUP mismatch\n");
+    check!(close(pipe_r) && close(ep), "FerrumOS: epoll close first set failed\n");
+
+    // EPOLLERR|EPOLLOUT for a writer with no reader, stdin
+    // at EOF and the console writable, in one wait.
+    let ep2 = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let Some((r2, w2)) = pipe_pair() else {
+        serial_write("FerrumOS: epoll second pipe failed\n");
+        return false;
+    };
+    check!(ep2 >= 3, "FerrumOS: epoll second create failed\n");
+    check!(ctl(ep2, EPOLL_CTL_ADD, w2, EPOLLOUT, 0x51) == 0,
+        "FerrumOS: epoll add writer failed\n");
+    check!(ctl(ep2, EPOLL_CTL_ADD, 0, EPOLLIN | EPOLLPRI | EPOLLRDHUP, 0x52) == 0,
+        "FerrumOS: epoll add stdin failed\n");
+    check!(ctl(ep2, EPOLL_CTL_ADD, 1, EPOLLOUT | EPOLLWRNORM | EPOLLWAKEUP, 0x53) == 0,
+        "FerrumOS: epoll add stdout failed\n");
+    check!(close(r2), "FerrumOS: epoll close reader failed\n");
+    let (n, out) = wait(ep2, 4, 0);
+    let mut seen = 0u64;
+    let mut i = 0usize;
+    while i < n as usize {
+        seen |= match (out[i].data, out[i].events) {
+            (0x51, e) if e == EPOLLERR | EPOLLOUT => 1,
+            (0x52, e) if e == EPOLLHUP => 2,
+            (0x53, e) if e == EPOLLOUT | EPOLLWRNORM => 4,
+            _ => 8,
+        };
+        i += 1;
+    }
+    check!(n == 3 && seen == 7, "FerrumOS: epoll ERR HUP console mismatch\n");
+    check!(close(w2) && close(ep2), "FerrumOS: epoll close second set failed\n");
+    serial_write("FerrumOS: epoll wait validation OK\n");
+
+    // Nesting: the outer instance reports the inner one's
+    // readiness, and closing the loop is -ELOOP.
+    let inner = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let outer = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let Some((r3, w3)) = pipe_pair() else {
+        serial_write("FerrumOS: epoll third pipe failed\n");
+        return false;
+    };
+    check!(inner >= 3 && outer >= 3, "FerrumOS: epoll nested create failed\n");
+    check!(ctl(inner, EPOLL_CTL_ADD, r3, EPOLLIN, 0x61) == 0,
+        "FerrumOS: epoll inner add failed\n");
+    check!(ctl(outer, EPOLL_CTL_ADD, inner, EPOLLIN, 0x62) == 0,
+        "FerrumOS: epoll outer add failed\n");
+    check!(wait(outer, 4, 0).0 == 0, "FerrumOS: epoll nested empty mismatch\n");
+    check!(write_byte(w3, b'n'), "FerrumOS: epoll nested write failed\n");
+    let (n, out) = wait(outer, 4, 0);
+    check!(n == 1 && out[0].events == EPOLLIN && out[0].data == 0x62,
+        "FerrumOS: epoll nested ready mismatch\n");
+    check!(ctl(inner, EPOLL_CTL_ADD, outer, EPOLLIN, 0) == -ELOOP,
+        "FerrumOS: epoll loop mismatch\n");
+    check!(drain(r3, 1), "FerrumOS: epoll nested drain failed\n");
+
+    // EPOLLEXCLUSIVE: one instance claims each edge.
+    let ep_a = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let ep_b = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    check!(ep_a >= 3 && ep_b >= 3, "FerrumOS: epoll exclusive create failed\n");
+    check!(ctl(ep_a, EPOLL_CTL_ADD, r3, EPOLLIN | EPOLLEXCLUSIVE, 0x71) == 0,
+        "FerrumOS: epoll exclusive add A failed\n");
+    check!(ctl(ep_b, EPOLL_CTL_ADD, r3, EPOLLIN | EPOLLEXCLUSIVE, 0x72) == 0,
+        "FerrumOS: epoll exclusive add B failed\n");
+    check!(write_byte(w3, b'e'), "FerrumOS: epoll exclusive write failed\n");
+    check!(wait(ep_a, 4, 0).0 == 1, "FerrumOS: epoll exclusive A mismatch\n");
+    check!(wait(ep_b, 4, 0).0 == 0, "FerrumOS: epoll exclusive B claimed mismatch\n");
+    check!(drain(r3, 1) && write_byte(w3, b'f'),
+        "FerrumOS: epoll exclusive rewrite failed\n");
+    check!(wait(ep_b, 4, 0).0 == 1, "FerrumOS: epoll exclusive B next mismatch\n");
+    check!(wait(ep_a, 4, 0).0 == 0, "FerrumOS: epoll exclusive A claimed mismatch\n");
+    check!(drain(r3, 1), "FerrumOS: epoll exclusive drain failed\n");
+    check!(close(ep_a) && close(ep_b), "FerrumOS: epoll exclusive close failed\n");
+
+    // maxevents truncation keeps the rest deliverable.
+    let ep_t = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let Some((r4, w4)) = pipe_pair() else {
+        serial_write("FerrumOS: epoll fourth pipe failed\n");
+        return false;
+    };
+    check!(ep_t >= 3, "FerrumOS: epoll truncate create failed\n");
+    check!(ctl(ep_t, EPOLL_CTL_ADD, r3, EPOLLIN, 0x81) == 0
+        && ctl(ep_t, EPOLL_CTL_ADD, r4, EPOLLIN, 0x82) == 0,
+        "FerrumOS: epoll truncate add failed\n");
+    check!(write_byte(w3, b'g') && write_byte(w4, b'h'),
+        "FerrumOS: epoll truncate write failed\n");
+    // One at a time: the level-triggered first interest is
+    // reported again until drained, then the second one is,
+    // exactly as on Linux; neither is lost to truncation.
+    let (n1, out1) = wait(ep_t, 1, 0);
+    check!(n1 == 1, "FerrumOS: epoll truncate first mismatch\n");
+    // Ready interests rotate: the next maxevents=1 wait
+    // returns the other one, as on Linux.
+    let (nr, outr) = wait(ep_t, 1, 0);
+    check!(
+        nr == 1 && outr[0].data != out1[0].data,
+        "FerrumOS: epoll truncate rotation mismatch\n"
+    );
+    check!(wait(ep_t, 4, 0).0 == 2, "FerrumOS: epoll truncate level mismatch\n");
+    let first_fd = if out1[0].data == 0x81 { r3 } else { r4 };
+    let second_data = if out1[0].data == 0x81 { 0x82 } else { 0x81 };
+    check!(drain(first_fd, 1), "FerrumOS: epoll truncate drain first failed\n");
+    let (n2, out2) = wait(ep_t, 1, 0);
+    check!(
+        n2 == 1 && out2[0].data == second_data,
+        "FerrumOS: epoll truncate second mismatch\n"
+    );
+    check!(
+        drain(if first_fd == r3 { r4 } else { r3 }, 1),
+        "FerrumOS: epoll truncate drain failed\n"
+    );
+    check!(close(ep_t) && close(r4) && close(w4),
+        "FerrumOS: epoll truncate close failed\n");
+
+    // A dup keeps the interest alive after the registered
+    // number closes; the last close removes it.
+    let ep_d = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    check!(ep_d >= 3, "FerrumOS: epoll dup create failed\n");
+    check!(ctl(ep_d, EPOLL_CTL_ADD, r3, EPOLLIN, 0x91) == 0,
+        "FerrumOS: epoll dup add failed\n");
+    let r3_dup = sys(SYS_DUP, r3 as u64, 0, 0);
+    check!(r3_dup >= 3, "FerrumOS: epoll dup failed\n");
+    check!(close(r3), "FerrumOS: epoll dup close original failed\n");
+    check!(write_byte(w3, b'd'), "FerrumOS: epoll dup write failed\n");
+    let (n, out) = wait(ep_d, 4, 0);
+    check!(n == 1 && out[0].data == 0x91, "FerrumOS: epoll dup still reports mismatch\n");
+    check!(close(r3_dup), "FerrumOS: epoll dup close last failed\n");
+    check!(wait(ep_d, 4, 0).0 == 0, "FerrumOS: epoll dup removed mismatch\n");
+    check!(close(w3) && close(ep_d) && close(inner) && close(outer),
+        "FerrumOS: epoll nested close failed\n");
+
+    // Nesting depth: five instances chain, the sixth is
+    // -ELOOP, and readiness reaches the top.
+    let Some((r5, w5)) = pipe_pair() else {
+        serial_write("FerrumOS: epoll fifth pipe failed\n");
+        return false;
+    };
+    let mut chain = [0i64; 6];
+    let mut i = 0usize;
+    while i < 6 {
+        chain[i] = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+        check!(chain[i] >= 3, "FerrumOS: epoll chain create failed\n");
+        i += 1;
+    }
+    check!(ctl(chain[0], EPOLL_CTL_ADD, r5, EPOLLIN, 0xA0) == 0,
+        "FerrumOS: epoll chain add pipe failed\n");
+    i = 1;
+    while i < 5 {
+        check!(
+            ctl(chain[i], EPOLL_CTL_ADD, chain[i - 1], EPOLLIN, 0xA0 + i as u64)
+                == 0,
+            "FerrumOS: epoll chain nest failed\n"
+        );
+        i += 1;
+    }
+    check!(
+        ctl(chain[5], EPOLL_CTL_ADD, chain[4], EPOLLIN, 0) == -ELOOP,
+        "FerrumOS: epoll chain depth mismatch\n"
+    );
+    check!(write_byte(w5, b'k'), "FerrumOS: epoll chain write failed\n");
+    let (n, out) = wait(chain[4], 4, 0);
+    check!(n == 1 && out[0].data == 0xA4, "FerrumOS: epoll chain ready mismatch\n");
+    i = 0;
+    while i < 6 {
+        check!(close(chain[i]), "FerrumOS: epoll chain close failed\n");
+        i += 1;
+    }
+    check!(close(r5) && close(w5), "FerrumOS: epoll chain pipe close failed\n");
+    check!(
+        sys(SYS_UNLINK, c"/epoll.txt".as_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: epoll unlink failed\n"
+    );
+    serial_write("FerrumOS: epoll nested exclusive dup close OK\n");
+
+    // The ring-3 program: blocking, fork sharing, signals.
+    // SAFETY: interrupts are off and ring-3 setup from unit-022
+    // is in place; the scheduler contract above holds.
+    unsafe {
+        let Some((kind, status)) =
+            process_scheduler_layout(EPOLL_CODE, b"epoll", 0x4000, 8192)
+        else {
+            serial_write("FerrumOS: epoll scheduler did not finish\n");
+            return false;
+        };
+        if kind != 1 || status != 0 {
+            serial_write("FerrumOS: epoll program kind ");
+            serial_write_u64(kind);
+            serial_write(" status ");
+            serial_write_u64(status as u64);
+            serial_write("\n");
+            return false;
+        }
+        let next_pid = core::ptr::addr_of!(NEXT_PID).read_volatile();
+        let mut live = 0u64;
+        let mut i = 0;
+        while i < MAX_PROCS {
+            let proc = *core::ptr::addr_of!(PROCESSES[i]);
+            if proc.state == ProcState::Runnable
+                || proc.state == ProcState::Waiting
+                || proc.state == ProcState::Stopped
+                || (proc.state == ProcState::Zombie && proc.pid != 1)
+            {
+                live += 1;
+            }
+            i += 1;
+        }
+        let state = &*core::ptr::addr_of!(SYSCALL_STATE);
+        let open_pipes = state.pipes.iter().filter(|pipe| pipe.used).count();
+        let open_descs = state
+            .descs
+            .iter()
+            .filter(|desc| desc.used && desc.kind != DESC_FILE)
+            .count();
+        let open_epolls =
+            state.epolls.iter().filter(|inst| inst.used).count();
+        if next_pid != 5
+            || live != 0
+            || open_pipes != 0
+            || open_descs != 0
+            || open_epolls != 0
+            || sys(SYS_GETPID, 0, 0, 0) != 1
+        {
+            serial_write("FerrumOS: epoll process table not clean\n");
+            return false;
+        }
+        serial_write("FerrumOS: unit-027 verified\n");
+        true
+    }
+}
+
 /// Unit-028 check: pipe capacity. A new pipe holds the Linux
 /// default 64 KiB and F_GETPIPE_SZ says so on both ends;
 /// F_SETPIPE_SZ rounds up to a power of two with a one-page
@@ -13444,6 +15100,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !readiness_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !epoll_check() {
         debug_exit(0x11);
         halt_loop()
     }
