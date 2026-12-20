@@ -512,6 +512,85 @@ fn filesystem_check() -> bool {
     }
 }
 
+/// Run one shell command line. Returns false when the shell should exit.
+fn shell_command(line: &[u8]) -> bool {
+    if line == b"help" {
+        serial_write("FerrumOS shell commands: help, echo, version, uname, exit\n");
+    } else if line.starts_with(b"echo ") {
+        for &byte in &line[5..] {
+            serial_write_byte(byte);
+        }
+        serial_write("\n");
+    } else if line == b"version" {
+        serial_write("FerrumOS 0.1.0\n");
+    } else if line == b"uname" {
+        serial_write("FerrumOS x86_64 Rust\n");
+    } else if line == b"exit" {
+        return false;
+    } else if !line.is_empty() {
+        serial_write("FerrumOS shell: unknown command\n");
+    }
+    true
+}
+
+/// Milestone 7: interactive shell.
+///
+/// Reads keyboard lines and runs built-in tools: help, echo, version,
+/// uname, exit. The QEMU harness types real commands.
+fn shell_check(system_table: *mut EfiSystemTable) -> bool {
+    unsafe {
+        let boot_services = (*system_table).boot_services;
+        let con_in = (*system_table).con_in;
+        if boot_services.is_null() || con_in.is_null() {
+            return false;
+        }
+        serial_write("FerrumOS: milestone 7 - shell ready\n");
+        serial_write("ferrum$ ");
+        let mut line = [0u8; 64];
+        let mut len = 0usize;
+        let mut commands_run = 0u64;
+        loop {
+            let mut events = [(*con_in).wait_for_key];
+            let mut index: usize = 0;
+            let status = ((*boot_services).wait_for_event)(1, events.as_mut_ptr(), &mut index);
+            if status != 0 {
+                return false;
+            }
+            let mut key = InputKey { scan_code: 0, unicode_char: 0 };
+            let status = ((*con_in).read_key_stroke)(con_in, &mut key);
+            if status != 0 || key.unicode_char == 0 {
+                continue;
+            }
+            let ch = key.unicode_char as u8;
+            if ch == b'\r' || ch == b'\n' {
+                serial_write("\n");
+                commands_run += 1;
+                if !shell_command(&line[..len]) {
+                    break;
+                }
+                len = 0;
+                serial_write("ferrum$ ");
+            } else if ch >= 32 && ch < 127 && len < line.len() {
+                line[len] = ch;
+                len += 1;
+                serial_write_byte(ch);
+            }
+            if commands_run > 20 {
+                return false;
+            }
+        }
+        serial_write("FerrumOS: shell exited after ");
+        serial_write_u64(commands_run);
+        serial_write(" commands\n");
+        if commands_run >= 3 {
+            serial_write("FerrumOS: milestone 7 verified\n");
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -578,6 +657,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !filesystem_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !shell_check(system_table) {
         debug_exit(0x11);
         halt_loop()
     }

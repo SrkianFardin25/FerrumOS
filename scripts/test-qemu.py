@@ -42,6 +42,10 @@ EXPECTED = [
     "FerrumOS: read hello.txt OK",
     "FerrumOS: delete notes.txt OK",
     "milestone 6 verified",
+    "FerrumOS: milestone 7 - shell ready",
+    "ferrum$ echo ferrum",
+    "FerrumOS 0.1.0",
+    "milestone 7 verified",
 ]
 
 
@@ -76,6 +80,7 @@ def main():
 
     deadline = time.time() + 40
     sent_keys = False
+    sent_shell = False
     try:
         while time.time() < deadline:
             if proc.poll() is not None:
@@ -94,6 +99,23 @@ def main():
                             mon.sendall(f"sendkey {key}\n".encode())
                             time.sleep(0.3)
                     sent_keys = True
+                except OSError:
+                    pass
+                time.sleep(1)
+            elif not sent_shell and "shell ready" in log and os.path.exists(MONITOR_SOCK):
+                try:
+                    with socket.socket(socket.AF_UNIX) as mon:
+                        mon.settimeout(2)
+                        mon.connect(MONITOR_SOCK)
+                        mon.recv(4096)
+                        for command in ("echo ferrum", "version", "exit"):
+                            for ch in command:
+                                key = "spc" if ch == " " else ch
+                                mon.sendall(f"sendkey {key}\n".encode())
+                                time.sleep(0.05)
+                            mon.sendall(b"sendkey ret\n")
+                            time.sleep(0.5)
+                    sent_shell = True
                 except OSError:
                     pass
                 time.sleep(1)
