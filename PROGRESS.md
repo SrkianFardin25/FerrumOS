@@ -4,7 +4,7 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-033 — memfd_create (memfd_create, sealing fcntl, anonymous file read/write, poll/epoll readiness)
+- unit-034 — pidfd (pidfd_open, pidfd_send_signal, process exit readiness, poll/epoll readiness)
 
 ## Done
 
@@ -43,6 +43,7 @@ STATUS: IN PROGRESS
 | unit-030 timerfd (timerfd_create, timerfd_settime, timerfd_gettime, expiration read, poll/epoll readiness) | 52ab65e | G1-G5 |
 | unit-031 signalfd (signalfd/signalfd4, signal mask, signalfd_siginfo read, poll/epoll readiness) | b4998aa | G1-G5 |
 | unit-032 inotify (inotify_init/init1, inotify_add_watch, inotify_rm_watch, filesystem events, poll/epoll readiness) | 1d61a2b | G1-G5 |
+| unit-033 memfd_create (memfd_create, ftruncate, sealing fcntl, anonymous file read/write, poll/epoll readiness) | a007250 | G1-G5 |
 
 ## Parked
 
@@ -81,3 +82,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-030 done, G1-G5 pass, commit 52ab65e
 - 2026-12-20 unit-031 done, G1-G5 pass, commit b4998aa
 - 2026-12-20 unit-032 done, G1-G5 pass, commit 1d61a2b
+- 2026-12-20 unit-033 done, G1-G5 pass, commit a007250
