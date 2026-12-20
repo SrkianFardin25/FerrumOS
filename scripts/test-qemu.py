@@ -35,6 +35,9 @@ EXPECTED = [
     "FerrumOS: task beta step 3",
     "FerrumOS: task gamma step 4",
     "milestone 4 verified",
+    "Hello from user program via syscall",
+    "FerrumOS: user program exit code 0",
+    "milestone 5 verified",
 ]
 
 

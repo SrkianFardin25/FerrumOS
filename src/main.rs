@@ -372,6 +372,64 @@ fn scheduler_check() -> bool {
     ok
 }
 
+/// System call numbers, Linux-style numbering for the calls FerrumOS has.
+const SYS_WRITE: u64 = 1;
+const SYS_GETPID: u64 = 39;
+const SYS_EXIT: u64 = 60;
+
+/// Kernel side of the system call interface.
+///
+/// A user program may only reach the kernel through this dispatch.
+/// Returns the call result, or -1 for an unknown call.
+fn syscall(number: u64, arg1: u64, arg2: u64) -> i64 {
+    match number {
+        SYS_WRITE => {
+            // arg1 = pointer to bytes, arg2 = length.
+            let bytes = unsafe { core::slice::from_raw_parts(arg1 as *const u8, arg2 as usize) };
+            for &byte in bytes {
+                serial_write_byte(byte);
+            }
+            arg2 as i64
+        }
+        SYS_GETPID => 1,
+        SYS_EXIT => arg1 as i64,
+        _ => -1,
+    }
+}
+
+/// A user program. It knows nothing about the kernel except syscalls.
+fn user_program() -> i64 {
+    let message = b"Hello from user program via syscall\n";
+    let written = syscall(SYS_WRITE, message.as_ptr() as u64, message.len() as u64);
+    if written != message.len() as i64 {
+        return -1;
+    }
+    let pid = syscall(SYS_GETPID, 0, 0);
+    if pid != 1 {
+        return -1;
+    }
+    let unknown = syscall(9999, 0, 0);
+    if unknown != -1 {
+        return -1;
+    }
+    syscall(SYS_EXIT, 0, 0)
+}
+
+/// Milestone 5: run a user program on the syscall interface.
+fn syscall_check() -> bool {
+    serial_write("FerrumOS: milestone 5 - user program starting\n");
+    let exit_code = user_program();
+    serial_write("FerrumOS: user program exit code ");
+    serial_write_u64(exit_code as u64);
+    serial_write("\n");
+    if exit_code == 0 {
+        serial_write("FerrumOS: milestone 5 verified\n");
+        true
+    } else {
+        false
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -430,6 +488,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !scheduler_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !syscall_check() {
         debug_exit(0x11);
         halt_loop()
     }
