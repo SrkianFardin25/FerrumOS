@@ -4,7 +4,7 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-024 — signals (kill, sigaction, signal delivery)
+- unit-025 — pipes (pipe, pipe2, blocking read/write, EOF, SIGPIPE)
 
 ## Done
 
@@ -34,6 +34,7 @@ STATUS: IN PROGRESS
 | unit-021 coreutils (ls, cat, echo, cp, rm) | b377998 | G1-G5 |
 | unit-022 ELF loader + ring 3 user programs | f53c4cb | G1-G5 |
 | unit-023 fork, execve and wait process model | 7a08da2 | G1-G5 |
+| unit-024 signals (kill, sigaction, signal delivery) | bcf08c7 | G1-G5 |
 
 ## Parked
 
@@ -63,3 +64,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-021 done, G1-G5 pass, commit b377998
 - 2026-12-20 unit-022 done, G1-G5 pass, commit f53c4cb
 - 2026-12-20 unit-023 done, G1-G5 pass, commit 7a08da2
+- 2026-12-20 unit-024 done, G1-G5 pass, commit bcf08c7
