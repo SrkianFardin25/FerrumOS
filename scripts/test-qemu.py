@@ -51,6 +51,9 @@ EXPECTED = [
     "milestone 8 verified",
     "FerrumOS: desktop drawn",
     "milestone 9 verified",
+    "FerrumOS: boot services exited, kernel owns the machine",
+    "FerrumOS: breakpoint interrupt handled by FerrumOS IDT",
+    "unit-009 verified",
 ]
 
 

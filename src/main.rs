@@ -61,7 +61,13 @@ struct BootServices {
     _restore_tpl: usize,
     allocate_pages: extern "efiapi" fn(u32, u32, usize, *mut u64) -> EfiStatus,
     free_pages: extern "efiapi" fn(u64, usize) -> EfiStatus,
-    _get_memory_map: usize,
+    get_memory_map: extern "efiapi" fn(
+        *mut usize,
+        *mut u8,
+        *mut usize,
+        *mut usize,
+        *mut u32,
+    ) -> EfiStatus,
     allocate_pool: extern "efiapi" fn(u32, usize, *mut *mut core::ffi::c_void) -> EfiStatus,
     free_pool: extern "efiapi" fn(*mut core::ffi::c_void) -> EfiStatus,
     create_event: extern "efiapi" fn(
@@ -90,7 +96,8 @@ struct BootServices {
     _start_image: usize,
     _exit: usize,
     _unload_image: usize,
-    _exit_boot_services: usize,
+    exit_boot_services:
+        extern "efiapi" fn(*mut core::ffi::c_void, usize) -> EfiStatus,
     _get_next_monotonic_count: usize,
     _stall: usize,
     _set_watchdog_timer: usize,
@@ -825,6 +832,149 @@ fn desktop_check(system_table: *mut EfiSystemTable) -> bool {
     }
 }
 
+/// One 64-bit IDT gate descriptor.
+#[derive(Clone, Copy)]
+#[repr(C, packed)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+impl IdtEntry {
+    const fn empty() -> Self {
+        IdtEntry {
+            offset_low: 0,
+            selector: 0,
+            ist: 0,
+            type_attr: 0,
+            offset_mid: 0,
+            offset_high: 0,
+            reserved: 0,
+        }
+    }
+    fn set(&mut self, handler: u64, selector: u16) {
+        self.offset_low = handler as u16;
+        self.selector = selector;
+        self.ist = 0;
+        self.type_attr = 0x8E; // Present, ring 0, interrupt gate.
+        self.offset_mid = (handler >> 16) as u16;
+        self.offset_high = (handler >> 32) as u32;
+        self.reserved = 0;
+    }
+}
+
+static mut IDT: [IdtEntry; 256] = [IdtEntry::empty(); 256];
+static mut BREAKPOINT_HIT: u8 = 0;
+
+core::arch::global_asm!(
+    ".global ferrum_breakpoint_handler",
+    "ferrum_breakpoint_handler:",
+    "mov byte ptr [rip + ferrum_breakpoint_flag], 1",
+    "iretq",
+    ".global ferrum_breakpoint_flag",
+    "ferrum_breakpoint_flag: .byte 0",
+);
+
+extern "C" {
+    fn ferrum_breakpoint_handler();
+    static ferrum_breakpoint_flag: u8;
+}
+
+/// Unit-009: leave UEFI boot services and handle an interrupt ourselves.
+///
+/// After ExitBootServices no firmware service may be called. FerrumOS
+/// loads its own IDT, raises a breakpoint interrupt (int3), and its
+/// own handler records the hit and returns. Reference behaviour: a
+/// handled int3 returns to the next instruction, like Linux trap handling.
+fn exit_boot_services_check(
+    image_handle: *mut core::ffi::c_void,
+    system_table: *mut EfiSystemTable,
+) -> bool {
+    const EFI_LOADER_DATA: u32 = 2;
+    unsafe {
+        // SAFETY: boot_services points to the firmware table for this image.
+        let boot_services = (*system_table).boot_services;
+        if boot_services.is_null() {
+            return false;
+        }
+        // Allocate the memory-map buffer before the exit loop; allocating
+        // inside the loop would change the map key.
+        let mut map_buffer: *mut core::ffi::c_void = ptr::null_mut();
+        // SAFETY: allocate_pool writes a valid pointer on success.
+        let status = ((*boot_services).allocate_pool)(EFI_LOADER_DATA, 32_768, &mut map_buffer);
+        if status != 0 || map_buffer.is_null() {
+            serial_write("FerrumOS: memory map buffer allocation failed\n");
+            return false;
+        }
+
+        let mut exited = false;
+        for _ in 0..5 {
+            let mut map_size: usize = 32_768;
+            let mut map_key: usize = 0;
+            let mut descriptor_size: usize = 0;
+            let mut descriptor_version: u32 = 0;
+            // SAFETY: map_buffer is 32 KiB and the out-pointers are valid.
+            let status = ((*boot_services).get_memory_map)(
+                &mut map_size,
+                map_buffer as *mut u8,
+                &mut map_key,
+                &mut descriptor_size,
+                &mut descriptor_version,
+            );
+            if status != 0 {
+                serial_write("FerrumOS: get memory map failed\n");
+                return false;
+            }
+            // SAFETY: image_handle and map_key come from the firmware.
+            let status = ((*boot_services).exit_boot_services)(image_handle, map_key);
+            if status == 0 {
+                exited = true;
+                break;
+            }
+        }
+        if !exited {
+            serial_write("FerrumOS: exit boot services failed\n");
+            return false;
+        }
+        serial_write("FerrumOS: boot services exited, kernel owns the machine\n");
+
+        // From here: no firmware calls. Serial port and CPU only.
+        // SAFETY: cli/lidt/int3 are the unit under test; the IDT below
+        // is fully built before lidt, and vector 3 points at our handler.
+        let cs: u16;
+        asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+        let handler = ferrum_breakpoint_handler as *const () as usize as u64;
+        IDT[3].set(handler, cs);
+        #[repr(C, packed)]
+        struct IdtPointer {
+            limit: u16,
+            base: u64,
+        }
+        let idt_pointer = IdtPointer {
+            limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+            base: core::ptr::addr_of!(IDT) as u64,
+        };
+        asm!("cli", options(nomem, nostack));
+        asm!("lidt [{}]", in(reg) &idt_pointer, options(nostack));
+        asm!("int3", options(nostack));
+        let hit = core::ptr::addr_of!(ferrum_breakpoint_flag).read_volatile();
+        let _ = BREAKPOINT_HIT;
+        if hit == 1 {
+            serial_write("FerrumOS: breakpoint interrupt handled by FerrumOS IDT\n");
+            serial_write("FerrumOS: unit-009 verified\n");
+            true
+        } else {
+            serial_write("FerrumOS: breakpoint handler did not run\n");
+            false
+        }
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -857,7 +1007,7 @@ fn halt_loop() -> ! {
 /// FerrumOS image.
 #[no_mangle]
 pub extern "efiapi" fn efi_main(
-    _image_handle: *mut core::ffi::c_void,
+    image_handle: *mut core::ffi::c_void,
     system_table: *mut EfiSystemTable,
 ) -> EfiStatus {
     serial_init();
@@ -903,6 +1053,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !desktop_check(system_table) {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !exit_boot_services_check(image_handle, system_table) {
         debug_exit(0x11);
         halt_loop()
     }
