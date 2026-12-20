@@ -59,6 +59,7 @@ Total: 96,006 files.
 | unit | commit | gates |
 |---|---|---|
 | arch/x86/boot/compressed/.gitignore | 4355b0d | verify 3x byte-identical to Linux 7.3.10 (non-code file, kept as-is) |
+| arch/x86/boot/compressed/acpi.c | f3775d9 | verify 3x pass (build, clippy, 11 tests) |
 
 ## Parked
 
@@ -9071,7 +9072,7 @@ linux-7.3.10/
 │   │   │   │   ├── vdso.lds.S
 │   │   │   │   └── vgettimeofday.c
 │   │   │   ├── .gitignore
-│   │   │   ├── acpi.c
+│   │   │   ├── acpi.c ✓
 │   │   │   ├── acpi_numa.c
 │   │   │   ├── acpi_parking_protocol.c
 │   │   │   ├── alternative.c
