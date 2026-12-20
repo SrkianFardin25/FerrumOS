@@ -4,7 +4,7 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-026 — readiness (poll, ppoll, select, pselect6)
+- unit-027 — epoll (epoll_create1, epoll_ctl, epoll_wait, epoll_pwait)
 
 ## Done
 
@@ -36,6 +36,7 @@ STATUS: IN PROGRESS
 | unit-023 fork, execve and wait process model | 7a08da2 | G1-G5 |
 | unit-024 signals (kill, sigaction, signal delivery) | bcf08c7 | G1-G5 |
 | unit-025 pipes (pipe, pipe2, blocking read/write, EOF, SIGPIPE) | e7d76df | G1-G5 |
+| unit-026 readiness (poll, ppoll, select, pselect6) | b2391bb | G1-G5 |
 
 ## Parked
 
@@ -67,3 +68,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-023 done, G1-G5 pass, commit 7a08da2
 - 2026-12-20 unit-024 done, G1-G5 pass, commit bcf08c7
 - 2026-12-20 unit-025 done, G1-G5 pass, commit e7d76df
+- 2026-12-20 unit-026 done, G1-G5 pass, commit b2391bb
