@@ -1,0 +1,11 @@
+[package]
+name = "ferrumos-boot"
+version = "0.1.0"
+edition = "2021"
+description = "FerrumOS UEFI loader: firmware entry, memory map, kernel handoff"
+
+[[bin]]
+name = "BOOTX64"
+path = "src/main.rs"
+
+[dependencies]
