@@ -4,7 +4,6 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-011 — PS/2 keyboard IRQ driver: key presses arrive as interrupts, no UEFI input
 - unit-012 — heap allocator: GlobalAlloc over a FerrumOS-managed heap
 - unit-013 — paging: FerrumOS builds and loads its own page tables
 - unit-014 — preemptive scheduler: timer IRQ switches tasks
@@ -31,6 +30,7 @@ STATUS: IN PROGRESS
 | unit-008 desktop on framebuffer | 810f75c | G1-G5 |
 | unit-009 ExitBootServices + own IDT | 1246537 | G1-G5 |
 | unit-010 PIT timer IRQ driver | eb68d02 | G1-G5 |
+| unit-011 PS/2 keyboard IRQ driver | 0d7320f | G1-G5 |
 
 ## Parked
 
@@ -47,3 +47,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 AGENTS.md contract and this PROGRESS.md adopted; loop follows them
 - 2026-12-20 unit-009 done, G1-G5 pass, commit 1246537
 - 2026-12-20 unit-010 done, G1-G5 pass, commit eb68d02
+- 2026-12-20 unit-011 done, G1-G5 pass, commit 0d7320f
