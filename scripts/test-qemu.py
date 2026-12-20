@@ -194,6 +194,10 @@ EXPECTED = [
     "FerrumOS: timerfd poll epoll OK",
     "FerrumOS: timerfd ring3 blocking OK",
     "unit-030 verified",
+    "FerrumOS: signalfd create mask OK",
+    "FerrumOS: signalfd descriptor poll OK",
+    "FerrumOS: signalfd ring3 signals OK",
+    "unit-031 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
