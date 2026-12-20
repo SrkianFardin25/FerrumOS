@@ -48,6 +48,15 @@ else
     exit 1
 fi
 
+# --- 1b. the interrupt stubs are what the table expects -------------------------------
+echo
+echo "== interrupt stubs"
+if scripts/check-idt.sh "$BUILD_DIR/esp/EFI/BOOT/KERNEL.ELF"; then
+    ok "every interrupt stub pushes its own vector and joins the common path"
+else
+    bad "an interrupt stub does not match what the table expects"
+fi
+
 # --- 2. the firmware reaches our loader ----------------------------------------------
 echo
 echo "== boot (UEFI entry)"
