@@ -24,7 +24,8 @@ Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 ## Next
 
-- arch/x86/kernel/ — CPU core folder, next target. Interrupts, IDT, timer.
+- init/ — start_kernel, joins everything. New top-level folder: needs
+  the user's yes before starting.
 
 ## Order of work
 
@@ -61,6 +62,7 @@ CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 | folder | commit | gates |
 |---|---|---|
 | arch/x86/boot/ | 862285c | G1-G5, verify 3x (build, clippy, QEMU boot) |
+| arch/x86/kernel/ | eb9b22a | G1-G5, verify 3x (build, clippy, QEMU boot) |
 
 ## Parked
 
@@ -87,6 +89,8 @@ CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 - 2026-12-20 branch exact-linux-tree created, all old files deleted (2a05100), fresh start
 - 2026-12-20 rewritten files deleted at user order; only AGENTS.md and PROGRESS.md remain
 - 2026-12-20 arch/x86/boot/ done (862285c), QEMU boot verified 3x
+- 2026-12-20 arch/x86/kernel/ done (eb9b22a), own GDT/IDT, PIC/PIT timer
+  interrupts delivered in QEMU, verify 3x
 - 2026-12-20 approach corrected at user order: folder tree only, no file-by-file conversion; folder target, read all files, write our own Rust, boot-verified
 
 ## Folder architecture tree (Linux 7.3.10)
@@ -1669,7 +1673,7 @@ linux-7.3.10/
 │   │   │   │   └── xen/
 │   │   │   └── uapi/
 │   │   │       └── asm/
-│   │   ├── kernel/
+│   │   ├── kernel/ ✓
 │   │   │   ├── acpi/
 │   │   │   ├── apic/
 │   │   │   ├── cpu/
