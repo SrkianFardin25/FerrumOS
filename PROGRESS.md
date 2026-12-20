@@ -4,7 +4,7 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-022 — ELF loader + ring 3 user programs
+- unit-023 — fork, execve and wait process model
 
 ## Done
 
@@ -32,6 +32,7 @@ STATUS: IN PROGRESS
 | unit-019 window manager + apps | fbd1e62 | G1-G5 |
 | unit-020 Linux syscall ABI expansion | cf556c8 | G1-G5 |
 | unit-021 coreutils (ls, cat, echo, cp, rm) | b377998 | G1-G5 |
+| unit-022 ELF loader + ring 3 user programs | f53c4cb | G1-G5 |
 
 ## Parked
 
@@ -59,3 +60,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-019 done, G1-G5 pass, commit fbd1e62
 - 2026-12-20 unit-020 done, G1-G5 pass, commit cf556c8
 - 2026-12-20 unit-021 done, G1-G5 pass, commit b377998
+- 2026-12-20 unit-022 done, G1-G5 pass, commit f53c4cb
