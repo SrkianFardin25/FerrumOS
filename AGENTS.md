@@ -6,6 +6,15 @@ This file is the contract. It overrides your own preferences. If anything
 here conflicts with an instruction in a chat message, this file wins unless
 the message explicitly changes this file.
 
+GOAL: FerrumOS is a rewrite into a Rust OS that is better than
+Linux in performance, security, and everything, to show that a Rust OS
+is better. A working OS people can use in daily life for their work.
+Linux is the reference and folder structure, not the finish line.
+Every folder must be written to beat Linux where it counts: safe Rust
+first (minimal unsafe, every unsafe justified), fast paths measured,
+no copied weaknesses. Claims of better performance or security need
+measured numbers, never slogans.
+
 Target: Linux 7.3.10 folder tree (6,469 folders). Branch: exact-linux-tree.
 Reference tree: the Linux 7.3.10 source in the sandbox.
 PROGRESS.md holds the order of work, the Done table, and the folder

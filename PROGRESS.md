@@ -6,6 +6,15 @@ FerrumOS — our own Rust OS following the Linux 7.3.10 folder
 architecture tree. We do not convert every Linux file. One folder is
 the target at a time: read all its files, understand what it does,
 then write our own Rust code for it, joined so the kernel boots.
+GOAL: FerrumOS is a rewrite into a Rust OS that is better than
+Linux in performance, security, and everything, to show that a Rust OS
+is better. A working OS people can use in daily life for their work.
+Linux is the reference and folder structure, not the finish line.
+Every folder must be written to beat Linux where it counts: safe Rust
+first (minimal unsafe, every unsafe justified), fast paths measured,
+no copied weaknesses. Claims of better performance or security need
+measured numbers, never slogans.
+
 Reference: Linux 7.3.10 (6,469 folders, 96,006 files).
 Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
