@@ -58,6 +58,7 @@ Total: 96,006 files.
 
 | unit | commit | gates |
 |---|---|---|
+| arch/x86/boot/compressed/.gitignore | 4355b0d | verify 3x byte-identical to Linux 7.3.10 (non-code file, kept as-is) |
 
 ## Parked
 
@@ -72,6 +73,7 @@ Total: 96,006 files.
 
 - 2026-12-20 branch exact-linux-tree created, all old files deleted (2a05100), fresh start
 - 2026-12-20 PROGRESS.md created for the folder-by-folder conversion
+- 2026-12-20 arch/x86/boot/compressed/.gitignore done (4355b0d), first file in tree order
 
 ## Full architecture tree (Linux 7.3.10)
 
@@ -17921,7 +17923,7 @@ linux-7.3.10/
 │   ├── x86/
 │   │   ├── boot/
 │   │   │   ├── compressed/
-│   │   │   │   ├── .gitignore
+│   │   │   │   ├── .gitignore ✓
 │   │   │   │   ├── acpi.c
 │   │   │   │   ├── cmdline.c
 │   │   │   │   ├── cpuflags.c
