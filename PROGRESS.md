@@ -55,7 +55,9 @@ Linux, with 20 consecutive boots producing identical output.
 - The return path from an exception handler. A breakpoint is delivered, the handler runs and
   prints, but the `iretq` lands back on the `int3` instead of the instruction after it, so the
   frame is not yet being restored exactly. Interrupts are masked and nothing in the boot path
-  depends on this.
+  depends on this. The stubs themselves are no longer a suspect: `scripts/check-idt.sh`
+  disassembles the built kernel and confirms each of the 32 stubs pushes its own vector number
+  and joins the common path, and `verify.sh` runs it on every build.
 
 ### Not started
 - Disk driver (virtio-blk), read-only filesystem, ELF64 loader, ring 3 entry, system calls.
