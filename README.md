@@ -29,4 +29,4 @@ QEMU (`qemu-system-x86_64`) and OVMF firmware; it says exactly what is missing i
 
 ## License
 
-Not chosen yet. Until it is, nothing from outside this repository is incorporated.
+MIT. See `LICENSE`. Anything added to this repository has to be compatible with it.
