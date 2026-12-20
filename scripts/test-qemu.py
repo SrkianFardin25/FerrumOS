@@ -184,6 +184,11 @@ EXPECTED = [
     "FerrumOS: pipe capacity data preserved OK",
     "FerrumOS: pipe capacity default 65536 OK",
     "unit-028 verified",
+    "FerrumOS: eventfd create counter OK",
+    "FerrumOS: eventfd semaphore overflow OK",
+    "FerrumOS: eventfd poll epoll OK",
+    "FerrumOS: eventfd ring3 blocking OK",
+    "unit-029 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.

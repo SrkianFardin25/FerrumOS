@@ -466,6 +466,8 @@ const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_EVENTFD: u64 = 284;
+const SYS_EVENTFD2: u64 = 290;
 const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
@@ -604,6 +606,17 @@ const EPOLL_MAX_NEST: usize = 5;
 /// Linux caps maxevents at INT_MAX / sizeof(struct epoll_event).
 const EPOLL_MAX_EVENTS: i64 = i32::MAX as i64 / 12;
 
+/// Eventfd (unit-029): a u64 counter behind a descriptor.
+/// The counter caps at EVENTFD_MAX (2^64 - 2); a write that
+/// would pass it blocks (or -EAGAIN), writing 2^64 - 1 itself
+/// is -EINVAL, and a read returns the whole counter (one in
+/// semaphore mode) and resets it. The initial value is an
+/// unsigned int, truncated exactly as the Linux syscall
+/// signature truncates it.
+const EFD_SEMAPHORE: u64 = 1;
+const MAX_EVENTFDS: usize = 8;
+const EVENTFD_MAX: u64 = u64::MAX - 1;
+
 /// One file or directory behind the syscall interface. Files are
 /// addressed by their normalised absolute path.
 #[derive(Clone, Copy)]
@@ -645,6 +658,7 @@ const DESC_FILE: u8 = 0;
 const DESC_PIPE_READ: u8 = 1;
 const DESC_PIPE_WRITE: u8 = 2;
 const DESC_EPOLL: u8 = 3;
+const DESC_EVENTFD: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct OpenDesc {
@@ -658,6 +672,8 @@ struct OpenDesc {
     pipe: usize,
     /// Epoll instance index, when kind is DESC_EPOLL (unit-027).
     epoll: usize,
+    /// Eventfd index, when kind is DESC_EVENTFD (unit-029).
+    eventfd: usize,
     nonblock: bool,
     /// O_DIRECT packet mode, on a pipe write end (unit-025).
     direct: bool,
@@ -675,6 +691,7 @@ impl OpenDesc {
             kind: DESC_FILE,
             pipe: 0,
             epoll: 0,
+            eventfd: 0,
             nonblock: false,
             direct: false,
         }
@@ -810,6 +827,33 @@ impl EpollInstance {
     }
 }
 
+/// One eventfd (unit-029): the counter and its mode, plus the
+/// per-direction readiness generations edge-triggered epoll
+/// compares against: `read_gen` moves on every successful
+/// write (even of zero, as on Linux), `write_gen` on every
+/// successful read, so a partial semaphore drain is no new
+/// readable edge and a small write is no new writable edge.
+#[derive(Clone, Copy)]
+struct EventFd {
+    used: bool,
+    counter: u64,
+    semaphore: bool,
+    read_gen: u64,
+    write_gen: u64,
+}
+
+impl EventFd {
+    const fn empty() -> Self {
+        EventFd {
+            used: false,
+            counter: 0,
+            semaphore: false,
+            read_gen: 0,
+            write_gen: 0,
+        }
+    }
+}
+
 /// Kernel state behind the syscall ABI: files, descriptors, the
 /// current directory and the program break arena.
 struct SyscallState {
@@ -823,6 +867,7 @@ struct SyscallState {
     fd_cloexec: [bool; SYS_MAX_FDS],
     pipes: [Pipe; MAX_PIPES],
     epolls: [EpollInstance; MAX_EPOLL_INSTANCES],
+    eventfds: [EventFd; MAX_EVENTFDS],
     /// EPOLLEXCLUSIVE claims (unit-027): (target, generation,
     /// instance) of the last exclusive delivery for a target,
     /// so a second instance watching the same descriptor
@@ -853,6 +898,7 @@ impl SyscallState {
             fd_cloexec: [false; SYS_MAX_FDS],
             pipes: [Pipe::empty(); MAX_PIPES],
             epolls: [EpollInstance::empty(); MAX_EPOLL_INSTANCES],
+            eventfds: [EventFd::empty(); MAX_EVENTFDS],
             exclusive_claims: [(-1, 0, usize::MAX); MAX_EPOLL_ENTRIES],
             exclusive_next: 0,
             cwd,
@@ -976,6 +1022,10 @@ impl SyscallState {
                 }
                 if kind == DESC_EPOLL {
                     self.epolls[epoll_idx] = EpollInstance::empty();
+                }
+                if kind == DESC_EVENTFD {
+                    let eventfd_idx = desc.eventfd;
+                    self.eventfds[eventfd_idx] = EventFd::empty();
                 }
             }
             if kind == DESC_PIPE_READ || kind == DESC_PIPE_WRITE {
@@ -1175,6 +1225,40 @@ fn do_read(
     if desc.access == O_WRONLY {
         return IoOutcome::Done(-EBADF);
     }
+    if desc.kind == DESC_EVENTFD {
+        // Eventfd read (unit-029): fewer than 8 bytes is
+        // -EINVAL, an empty counter blocks or -EAGAIN (that
+        // error comes before any buffer fault, as on Linux),
+        // and a successful read takes the whole counter, or
+        // one in semaphore mode. The counter is taken before
+        // the copy out, so a faulting buffer is -EFAULT and
+        // the value is lost, exactly as on Linux.
+        if count < 8 {
+            return IoOutcome::Done(-EINVAL);
+        }
+        let eventfd = &mut state.eventfds[desc.eventfd];
+        if eventfd.counter == 0 {
+            if desc.nonblock {
+                return IoOutcome::Done(-EAGAIN);
+            }
+            return IoOutcome::WouldBlock;
+        }
+        let value = if eventfd.semaphore {
+            eventfd.counter -= 1;
+            1
+        } else {
+            let value = eventfd.counter;
+            eventfd.counter = 0;
+            value
+        };
+        eventfd.write_gen += 1;
+        // Freed counter space may let a blocked writer proceed.
+        wake_pipe_waiters();
+        if !out(0, &value.to_le_bytes()) {
+            return IoOutcome::Done(-EFAULT);
+        }
+        return IoOutcome::Done(8);
+    }
     if count == 0 {
         return IoOutcome::Done(0);
     }
@@ -1293,6 +1377,36 @@ fn do_write(
     if desc.access == O_RDONLY {
         return (IoOutcome::Done(-EBADF), false);
     }
+    if desc.kind == DESC_EVENTFD {
+        // Eventfd write (unit-029): exactly 8 bytes, copied
+        // in before any other check past the size, so a bad
+        // buffer is -EFAULT even when the write would block.
+        // The value 2^64 - 1 is -EINVAL; a sum past
+        // EVENTFD_MAX blocks or -EAGAIN and adds nothing.
+        if count != 8 {
+            return (IoOutcome::Done(-EINVAL), false);
+        }
+        let mut bytes = [0u8; 8];
+        if !input(0, &mut bytes) {
+            return (IoOutcome::Done(-EFAULT), false);
+        }
+        let value = u64::from_le_bytes(bytes);
+        if value == u64::MAX {
+            return (IoOutcome::Done(-EINVAL), false);
+        }
+        let eventfd = &mut state.eventfds[desc.eventfd];
+        if value > EVENTFD_MAX - eventfd.counter {
+            if desc.nonblock {
+                return (IoOutcome::Done(-EAGAIN), false);
+            }
+            return (IoOutcome::WouldBlock, false);
+        }
+        eventfd.counter += value;
+        eventfd.read_gen += 1;
+        // A raised counter may wake a blocked reader.
+        wake_pipe_waiters();
+        return (IoOutcome::Done(8), false);
+    }
     if count == 0 {
         return (IoOutcome::Done(0), false);
     }
@@ -1403,6 +1517,7 @@ fn do_pipe(state: &mut SyscallState, flags: u64) -> Result<(i64, i64), i64> {
             kind,
             pipe: pipe_idx,
             epoll: 0,
+            eventfd: 0,
             nonblock: flags & O_NONBLOCK != 0,
             direct,
         };
@@ -1559,17 +1674,24 @@ fn do_fcntl(state: &mut SyscallState, fd: u64, cmd: u64, arg: u64) -> i64 {
     let desc_copy = state.descs[slot as usize];
     match cmd {
         F_GETPIPE_SZ => {
-            return if desc_copy.kind == DESC_FILE {
-                -EBADF
-            } else {
+            // Only a pipe end has a size; every other
+            // descriptor (file, epoll, eventfd) is -EBADF,
+            // as on Linux.
+            return if desc_copy.kind == DESC_PIPE_READ
+                || desc_copy.kind == DESC_PIPE_WRITE
+            {
                 state.pipes[desc_copy.pipe].cap as i64
+            } else {
+                -EBADF
             };
         }
         F_SETPIPE_SZ => {
-            return if desc_copy.kind == DESC_FILE {
-                -EBADF
-            } else {
+            return if desc_copy.kind == DESC_PIPE_READ
+                || desc_copy.kind == DESC_PIPE_WRITE
+            {
                 set_pipe_size(state, desc_copy.pipe, arg)
+            } else {
+                -EBADF
             };
         }
         _ => {}
@@ -1731,6 +1853,20 @@ fn desc_poll_mask(state: &SyscallState, target: i32, depth: usize) -> u32 {
                         0
                     }
                 }
+                DESC_EVENTFD => {
+                    // Readable while the counter is nonzero,
+                    // writable while a write of one still
+                    // fits under EVENTFD_MAX (unit-029).
+                    let counter = state.eventfds[desc.eventfd].counter;
+                    let mut mask = 0u32;
+                    if counter > 0 {
+                        mask |= u32::from(POLLIN | POLLRDNORM);
+                    }
+                    if counter < EVENTFD_MAX {
+                        mask |= u32::from(POLLOUT | POLLWRNORM);
+                    }
+                    mask
+                }
                 DESC_EPOLL => {
                     if depth >= EPOLL_MAX_NEST {
                         return 0;
@@ -1773,7 +1909,12 @@ fn fd_poll_mask(state: &SyscallState, fd: i32) -> u16 {
 /// epoll instance folds its interests' generations and masks
 /// together, so an underlying edge moves the outer generation
 /// too; stdin and the console never move.
-fn desc_ready_gen(state: &SyscallState, target: i32, depth: usize) -> u64 {
+fn desc_ready_gen(
+    state: &SyscallState,
+    target: i32,
+    depth: usize,
+    events: u32,
+) -> u64 {
     match target {
         slot if slot >= 0 && (slot as usize) < SYS_MAX_FDS => {
             let desc = state.descs[slot as usize];
@@ -1783,6 +1924,28 @@ fn desc_ready_gen(state: &SyscallState, target: i32, depth: usize) -> u64 {
             match desc.kind {
                 DESC_PIPE_READ => state.pipes[desc.pipe].read_gen,
                 DESC_PIPE_WRITE => state.pipes[desc.pipe].write_gen,
+                DESC_EVENTFD => {
+                    // One descriptor, two directions
+                    // (unit-029): the generation follows the
+                    // interest, so a partial semaphore drain
+                    // is no new readable edge and a small
+                    // write is no new writable edge, as the
+                    // host kernel reports them. An interest
+                    // in both directions folds both.
+                    let eventfd = &state.eventfds[desc.eventfd];
+                    let readable =
+                        events & (EPOLLIN | EPOLLRDNORM | EPOLLPRI) != 0;
+                    let writable =
+                        events & (EPOLLOUT | EPOLLWRNORM) != 0;
+                    match (readable, writable) {
+                        (true, true) => eventfd
+                            .read_gen
+                            .wrapping_mul(0x100_0000_01B3)
+                            ^ eventfd.write_gen,
+                        (false, true) => eventfd.write_gen,
+                        _ => eventfd.read_gen,
+                    }
+                }
                 DESC_EPOLL => {
                     if depth >= EPOLL_MAX_NEST {
                         return 0;
@@ -1792,7 +1955,7 @@ fn desc_ready_gen(state: &SyscallState, target: i32, depth: usize) -> u64 {
                         if entry.used {
                             gen = gen
                                 .wrapping_mul(0x100_0000_01B3)
-                                ^ desc_ready_gen(state, entry.target, depth + 1)
+                                ^ desc_ready_gen(state, entry.target, depth + 1, entry.events)
                                 ^ u64::from(epoll_entry_mask(
                                     state,
                                     entry,
@@ -1832,7 +1995,7 @@ fn epoll_entry_mask(
     }
     if entry.events & EPOLLET != 0
         && entry.et_ready
-        && entry.et_gen == desc_ready_gen(state, entry.target, depth)
+        && entry.et_gen == desc_ready_gen(state, entry.target, depth, entry.events)
     {
         return 0;
     }
@@ -1872,7 +2035,7 @@ fn epoll_collect(
             continue;
         }
         if entry.events & EPOLLEXCLUSIVE != 0 {
-            let gen = desc_ready_gen(state, entry.target, 0);
+            let gen = desc_ready_gen(state, entry.target, 0, entry.events);
             let claimed = state.exclusive_claims.iter().any(|&(target, at, by)| {
                 target == entry.target && at == gen && by != inst
             });
@@ -1918,7 +2081,7 @@ fn epoll_commit(
         if !entry.used {
             continue;
         }
-        let gen = desc_ready_gen(state, entry.target, 0);
+        let gen = desc_ready_gen(state, entry.target, 0, entry.events);
         if entry.events & EPOLLEXCLUSIVE != 0 {
             let at = state.exclusive_next;
             state.exclusive_claims[at] = (entry.target, gen, inst);
@@ -2010,6 +2173,7 @@ fn do_epoll_create(state: &mut SyscallState, cloexec: bool) -> i64 {
         kind: DESC_EPOLL,
         pipe: 0,
         epoll: inst,
+        eventfd: 0,
         nonblock: false,
         direct: false,
     };
@@ -2021,6 +2185,68 @@ fn do_epoll_create(state: &mut SyscallState, cloexec: bool) -> i64 {
             err
         }
     }
+}
+
+/// Create an eventfd (unit-029) behind a new descriptor:
+/// -EINVAL for flags outside EFD_SEMAPHORE, O_NONBLOCK and
+/// O_CLOEXEC, -EMFILE when the descriptor table is full,
+/// -ENFILE when no eventfd or description is free, in the
+/// host kernel's order. The description is O_RDWR, as fcntl
+/// F_GETFL reports for an eventfd on Linux; semaphore mode is
+/// a property of the counter, not of the status flags.
+fn do_eventfd_create(state: &mut SyscallState, initval: u32, flags: u64) -> i64 {
+    if flags & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) != 0 {
+        return -EINVAL;
+    }
+    if !state.fds.contains(&-1) {
+        return -EMFILE;
+    }
+    let Some(idx) = state.eventfds.iter().position(|e| !e.used) else {
+        return -ENFILE;
+    };
+    let Some(desc_idx) = state.descs.iter().position(|desc| !desc.used)
+    else {
+        return -ENFILE;
+    };
+    state.eventfds[idx] = EventFd {
+        used: true,
+        counter: u64::from(initval),
+        semaphore: flags & EFD_SEMAPHORE != 0,
+        read_gen: 0,
+        write_gen: 0,
+    };
+    state.descs[desc_idx] = OpenDesc {
+        used: true,
+        refs: 1,
+        file: 0,
+        offset: 0,
+        access: O_RDWR,
+        append: false,
+        kind: DESC_EVENTFD,
+        pipe: 0,
+        epoll: 0,
+        eventfd: idx,
+        nonblock: flags & O_NONBLOCK != 0,
+        direct: false,
+    };
+    match state.alloc_fd_from(desc_idx, 0, flags & O_CLOEXEC != 0) {
+        Ok(fd) => fd,
+        Err(err) => {
+            state.descs[desc_idx].used = false;
+            state.eventfds[idx].used = false;
+            err
+        }
+    }
+}
+
+/// True when descriptor number `fd` is an eventfd (unit-029):
+/// the buffer pre-checks let its reads and writes through to
+/// the core, which gives -EINVAL/-EAGAIN/-EFAULT in Linux's
+/// order and takes the counter before a faulting copy out.
+fn fd_is_eventfd(state: &SyscallState, fd: u64) -> bool {
+    fd < SYS_MAX_FDS as u64
+        && state.fds[fd as usize] >= 0
+        && state.descs[state.fds[fd as usize] as usize].kind == DESC_EVENTFD
 }
 
 /// epoll_ctl core (unit-027), shared by the direct dispatch
@@ -2257,16 +2483,23 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
             // scheduler take the blocking path instead
             // (unit-025).
             let (fd, buf, count) = (args[0], args[1], args[2] as usize);
-            if count > 0 && buf == 0 {
+            if count > 0 && buf == 0 && !fd_is_eventfd(state, fd) {
                 // Still -EBADF first for a bad descriptor, as
                 // on Linux; do_read decides the order by
-                // checking the descriptor before copying.
+                // checking the descriptor before copying. An
+                // eventfd read goes to the core instead: its
+                // -EINVAL/-EAGAIN come before the buffer
+                // fault and a faulting copy still takes the
+                // counter, as on Linux (unit-029).
                 if fd >= SYS_MAX_FDS as u64 || state.fds[fd as usize] == -1 {
                     return -EBADF;
                 }
                 return -EFAULT;
             }
             let mut out = |offset: usize, bytes: &[u8]| {
+                if buf == 0 {
+                    return false;
+                }
                 // SAFETY: the caller passes a writable buffer
                 // of `count` bytes; at most `count` are copied.
                 unsafe {
@@ -2285,13 +2518,16 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
         }
         SYS_WRITE => {
             let (fd, buf, count) = (args[0], args[1], args[2] as usize);
-            if count > 0 && buf == 0 {
+            if count > 0 && buf == 0 && !fd_is_eventfd(state, fd) {
                 if fd >= SYS_MAX_FDS as u64 || state.fds[fd as usize] == -1 {
                     return -EBADF;
                 }
                 return -EFAULT;
             }
             let input = |offset: usize, bytes: &mut [u8]| {
+                if buf == 0 {
+                    return false;
+                }
                 // SAFETY: the caller passes a readable buffer
                 // of `count` bytes; at most `count` are copied.
                 unsafe {
@@ -2392,6 +2628,7 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
                 kind: DESC_FILE,
                 pipe: 0,
                 epoll: 0,
+                eventfd: 0,
                 nonblock: flags & O_NONBLOCK != 0,
                 direct: false,
             };
@@ -2440,6 +2677,16 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
                             0xE000 + desc.epoll as u64,
                         );
                     }
+                    if desc.kind == DESC_EVENTFD {
+                        // An anonymous-inode descriptor, like
+                        // epoll: mode 0600, no file type.
+                        return fill_stat(
+                            args[1],
+                            0o600,
+                            0,
+                            0xD000 + desc.eventfd as u64,
+                        );
+                    }
                     if desc.kind != DESC_FILE {
                         // A pipe is a FIFO, mode 0600, size 0.
                         return fill_stat(
@@ -2465,8 +2712,8 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
                 Err(err) => return err,
             };
             let desc = state.descs[desc_idx];
-            if desc.kind == DESC_EPOLL {
-                return 0; // Linux lets lseek on epoll succeed.
+            if desc.kind == DESC_EPOLL || desc.kind == DESC_EVENTFD {
+                return 0; // Linux lets lseek on epoll/eventfd succeed.
             }
             if desc.kind != DESC_FILE {
                 return -ESPIPE; // Pipes cannot be seeked.
@@ -3077,6 +3324,13 @@ fn syscall(number: u64, args: [u64; 6]) -> i64 {
                     None => wait_until_tick(ticks_now() + 1),
                 }
             }
+        }
+        SYS_EVENTFD | SYS_EVENTFD2 => {
+            // Direct dispatch (unit-029). The initial value
+            // is an unsigned int; the old eventfd call takes
+            // no flags.
+            let flags = if number == SYS_EVENTFD { 0 } else { args[1] };
+            do_eventfd_create(state, args[0] as u32, flags)
         }
         SYS_EXIT | SYS_EXIT_GROUP => args[0] as i64,
         _ => -ENOSYS,
@@ -8011,6 +8265,13 @@ core::arch::global_asm!(
     "je ferrum_syscall_process",
     "cmp rax, 291",
     "je ferrum_syscall_process",
+    // Unit-029 eventfd creation runs in process context too,
+    // with the descriptor table the scheduler owns; its
+    // blocking read/write already route above (0 and 1).
+    "cmp rax, 284",
+    "je ferrum_syscall_process",
+    "cmp rax, 290",
+    "je ferrum_syscall_process",
     "jmp ferrum_syscall_dispatch_path",
     "ferrum_syscall_process:",
     "cmp byte ptr [rip + ferrum_proc_mode], 0",
@@ -8876,9 +9137,21 @@ extern "sysv64" fn ferrum_syscall_dispatch(
     arg6: u64,
 ) -> i64 {
     let args = [arg1, arg2, arg3, arg4, arg5, arg6];
+    // Eventfd (unit-029): a bad buffer is the core's
+    // -EFAULT to give in Linux's order (after -EINVAL for a
+    // short count and -EAGAIN for an empty counter, with the
+    // counter taken on a faulting read), so it is not
+    // range-checked here.
+    // SAFETY: single-threaded kernel; interrupt handlers
+    // never touch the syscall state.
+    let eventfd_io = (number == SYS_READ || number == SYS_WRITE)
+        && fd_is_eventfd(
+            unsafe { &*core::ptr::addr_of!(SYSCALL_STATE) },
+            arg1,
+        );
     let pointers_ok = match number {
-        SYS_READ => user_range_ok(arg2, arg3, true),
-        SYS_WRITE => user_range_ok(arg2, arg3, false),
+        SYS_READ => eventfd_io || user_range_ok(arg2, arg3, true),
+        SYS_WRITE => eventfd_io || user_range_ok(arg2, arg3, false),
         SYS_OPEN | SYS_CHDIR | SYS_MKDIR | SYS_RMDIR | SYS_UNLINK => {
             user_range_ok(arg1, 1, false)
         }
@@ -12461,7 +12734,15 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                 // tables first, so a kernel pointer is -EFAULT
                 // and consumes nothing.
                 let count = saved.rdx as usize;
+                // An eventfd buffer is validated by the core
+                // instead (unit-029): -EINVAL/-EAGAIN before
+                // the fault, counter taken on a faulting read.
+                let eventfd_io = {
+                    let state = &*core::ptr::addr_of!(SYSCALL_STATE);
+                    fd_is_eventfd(state, saved.rdi)
+                };
                 if count > 0
+                    && !eventfd_io
                     && !user_range_ok(saved.rsi, saved.rdx, event == SYS_READ)
                 {
                     proc.context.rax = (-EFAULT) as u64;
@@ -12880,6 +13161,21 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                     let state = &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
                     do_epoll_create(state, saved.rdi & O_CLOEXEC != 0)
                 };
+                proc.context.rax = result as u64;
+                true
+            }
+            SYS_EVENTFD | SYS_EVENTFD2 => {
+                // Creation (unit-029) in process context, so
+                // the descriptor lands in the caller's table;
+                // blocking reads and writes park through the
+                // pending-io path above.
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.state = ProcState::Runnable;
+                let flags = if event == SYS_EVENTFD { 0 } else { saved.rsi };
+                let state = &mut *core::ptr::addr_of_mut!(SYSCALL_STATE);
+                let result =
+                    do_eventfd_create(state, saved.rdi as u32, flags);
                 proc.context.rax = result as u64;
                 true
             }
@@ -14951,6 +15247,688 @@ fn pipe_capacity_check() -> bool {
     true
 }
 
+/// Unit-029 eventfd program: a ring-3 program that checks
+/// creation flags and descriptor shape, counter accumulation
+/// and reset, semaphore reads, poll readiness, a child's
+/// write waking a blocking read, a blocking overflow write
+/// completing once a child drains the counter, -EINTR from a
+/// handler without SA_RESTART, and a restarted read
+/// completing on the child's write. The same program passes
+/// unchanged on host Linux. Each mismatch exits with its own
+/// code (1-37, children 60-63). Its data segment sits at
+/// 0x404000 with an 8 KiB BSS; the handler flag lives there.
+const EVENTFD_CODE: &[u8] = &[
+    0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0x57, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45,
+    0x31, 0xc0, 0x41, 0x56, 0x45, 0x31, 0xc9, 0xb8, 0x22, 0x01, 0x00, 0x00,
+    0xbe, 0x02, 0x00, 0x00, 0x00, 0x41, 0x55, 0x48, 0x89, 0xd7, 0x41, 0x54,
+    0x55, 0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0xc7, 0x04, 0x24, 0x00, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xea, 0x74, 0x0f, 0xb8, 0xe7,
+    0x00, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f,
+    0x05, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+    0xb8, 0x22, 0x01, 0x00, 0x00, 0xbe, 0x00, 0x08, 0x08, 0x00, 0x48, 0x89,
+    0xd7, 0x0f, 0x05, 0x49, 0x89, 0xc4, 0x83, 0xf8, 0x02, 0x7f, 0x0f, 0xb8,
+    0xe7, 0x00, 0x00, 0x00, 0xbf, 0x02, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6,
+    0x0f, 0x05, 0x49, 0x63, 0xec, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0x31, 0xd2, 0xb8, 0x48, 0x00, 0x00, 0x00, 0xbe, 0x01, 0x00,
+    0x00, 0x00, 0x48, 0x89, 0xef, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x01, 0x74,
+    0x0f, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x03, 0x00, 0x00, 0x00, 0x48,
+    0x89, 0xd6, 0x0f, 0x05, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31,
+    0xc9, 0x31, 0xd2, 0xb8, 0x48, 0x00, 0x00, 0x00, 0xbe, 0x03, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xef, 0x0f, 0x05, 0x48, 0x3d, 0x02, 0x08, 0x00, 0x00,
+    0x74, 0x0f, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x04, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xd6, 0x0f, 0x05, 0x48, 0x89, 0xe3, 0x45, 0x31, 0xed, 0x45,
+    0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xba, 0x08, 0x00, 0x00,
+    0x00, 0x4c, 0x89, 0xe8, 0x48, 0x89, 0xef, 0x48, 0x89, 0xde, 0x0f, 0x05,
+    0x48, 0x83, 0xf8, 0xf5, 0x74, 0x12, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf,
+    0x05, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xee, 0x4c, 0x89, 0xea, 0x0f, 0x05,
+    0x44, 0x89, 0x64, 0x24, 0x08, 0x4c, 0x8d, 0x64, 0x24, 0x08, 0x45, 0x31,
+    0xd2, 0x45, 0x31, 0xc0, 0xc7, 0x44, 0x24, 0x0c, 0x05, 0x00, 0x00, 0x00,
+    0x45, 0x31, 0xc9, 0x31, 0xd2, 0x4c, 0x89, 0xe7, 0xb8, 0x07, 0x00, 0x00,
+    0x00, 0xbe, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x01,
+    0x0f, 0x84, 0x16, 0x09, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45,
+    0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x06,
+    0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x4c, 0x8d, 0x6c, 0x24,
+    0x10, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0x01,
+    0x00, 0x00, 0x00, 0xba, 0x08, 0x00, 0x00, 0x00, 0x48, 0x89, 0xef, 0x4c,
+    0x89, 0xee, 0x48, 0xc7, 0x44, 0x24, 0x10, 0x05, 0x00, 0x00, 0x00, 0x0f,
+    0x05, 0x48, 0x83, 0xf8, 0x08, 0x74, 0x11, 0x31, 0xd2, 0xb8, 0xe7, 0x00,
+    0x00, 0x00, 0xbf, 0x07, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05,
+    0x41, 0xbe, 0x08, 0x00, 0x00, 0x00, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0,
+    0x45, 0x31, 0xc9, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x89, 0xef, 0x4c,
+    0x89, 0xee, 0x4c, 0x89, 0xf2, 0x48, 0xc7, 0x44, 0x24, 0x10, 0x07, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x08, 0x74, 0x0f, 0x31, 0xd2,
+    0xb8, 0xe7, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xf7, 0x48, 0x89, 0xd6, 0x0f,
+    0x05, 0x31, 0xc0, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+    0x66, 0x89, 0x44, 0x24, 0x0e, 0xbe, 0x01, 0x00, 0x00, 0x00, 0x31, 0xd2,
+    0x4c, 0x89, 0xe7, 0xb8, 0x07, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83,
+    0xf8, 0x01, 0x0f, 0x84, 0x3c, 0x08, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31,
+    0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00,
+    0xbf, 0x09, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x45, 0x31,
+    0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0x31, 0xc0, 0xba, 0x08, 0x00,
+    0x00, 0x00, 0x48, 0x89, 0xef, 0x48, 0x89, 0xde, 0x0f, 0x05, 0x48, 0x83,
+    0xf8, 0x08, 0x0f, 0x84, 0xd8, 0x07, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31,
+    0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00,
+    0xbf, 0x0a, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x45, 0x31,
+    0xe4, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xba, 0x08,
+    0x00, 0x00, 0x00, 0x4c, 0x89, 0xe0, 0x48, 0x89, 0xef, 0x48, 0x89, 0xde,
+    0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf5, 0x74, 0x12, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0xbf, 0x0b, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe6, 0x4c, 0x89, 0xe2,
+    0x0f, 0x05, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31,
+    0xc9, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x48, 0x89, 0xef, 0x48, 0x89, 0xd6,
+    0x0f, 0x05, 0x48, 0x85, 0xc0, 0x74, 0x0c, 0xb8, 0xe7, 0x00, 0x00, 0x00,
+    0xbf, 0x0c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x45, 0x31, 0xd2, 0x45, 0x31,
+    0xc0, 0x45, 0x31, 0xc9, 0x31, 0xd2, 0xb8, 0x22, 0x01, 0x00, 0x00, 0xbf,
+    0x03, 0x00, 0x00, 0x00, 0xbe, 0x01, 0x08, 0x00, 0x00, 0x0f, 0x05, 0x48,
+    0x89, 0xc5, 0x83, 0xf8, 0x02, 0x7f, 0x0f, 0xb8, 0xe7, 0x00, 0x00, 0x00,
+    0xbf, 0x0d, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x48, 0x63,
+    0xed, 0x41, 0xbc, 0x03, 0x00, 0x00, 0x00, 0x41, 0xbe, 0x08, 0x00, 0x00,
+    0x00, 0x41, 0xbf, 0xe7, 0x00, 0x00, 0x00, 0x45, 0x31, 0xd2, 0x45, 0x31,
+    0xc0, 0x45, 0x31, 0xc9, 0x31, 0xc0, 0x48, 0x89, 0xef, 0x48, 0x89, 0xde,
+    0x4c, 0x89, 0xf2, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x08, 0x0f, 0x84, 0x19,
+    0x06, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0x4c, 0x89, 0xf8, 0xbf, 0x0e, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xd6, 0x0f, 0x05, 0x41, 0x83, 0xec, 0x01, 0x75, 0xc2, 0x45, 0x31, 0xe4,
+    0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xba, 0x08, 0x00,
+    0x00, 0x00, 0x4c, 0x89, 0xe0, 0x48, 0x89, 0xef, 0x48, 0x89, 0xde, 0x0f,
+    0x05, 0x48, 0x83, 0xf8, 0xf5, 0x74, 0x12, 0xb8, 0xe7, 0x00, 0x00, 0x00,
+    0xbf, 0x0f, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe6, 0x4c, 0x89, 0xe2, 0x0f,
+    0x05, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+    0xb8, 0x03, 0x00, 0x00, 0x00, 0x48, 0x89, 0xef, 0x48, 0x89, 0xd6, 0x0f,
+    0x05, 0x48, 0x85, 0xc0, 0x74, 0x0c, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf,
+    0x10, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45,
+    0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0x1c, 0x01, 0x00, 0x00, 0x48, 0x89,
+    0xd7, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x48, 0x89, 0xc5, 0x83, 0xf8, 0x02,
+    0x7f, 0x0c, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x11, 0x00, 0x00, 0x00,
+    0x0f, 0x05, 0x48, 0x63, 0xed, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0x31, 0xd2, 0xb8, 0x48, 0x00, 0x00, 0x00, 0xbe, 0x03, 0x00,
+    0x00, 0x00, 0x48, 0x89, 0xef, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x02, 0x74,
+    0x0f, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x12, 0x00, 0x00, 0x00, 0x48,
+    0x89, 0xd6, 0x0f, 0x05, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0,
+    0x45, 0x31, 0xc9, 0xb8, 0x39, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd7, 0x48,
+    0x89, 0xd6, 0x0f, 0x05, 0x49, 0x89, 0xc4, 0x48, 0x85, 0xc0, 0x0f, 0x88,
+    0x44, 0x05, 0x00, 0x00, 0x75, 0x54, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0,
+    0x45, 0x31, 0xc9, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x44, 0x24,
+    0x10, 0x2a, 0x00, 0x00, 0x00, 0xba, 0x08, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xef, 0x4c, 0x89, 0xee, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x08, 0x74, 0x12,
+    0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x3c, 0x00, 0x00, 0x00, 0x4c, 0x89,
+    0xe6, 0x4c, 0x89, 0xe2, 0x0f, 0x05, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45,
+    0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xd7, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0,
+    0x45, 0x31, 0xc9, 0x31, 0xc0, 0xba, 0x08, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xef, 0x48, 0x89, 0xde, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x08, 0x0f, 0x84,
+    0x74, 0x05, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0,
+    0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x14, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0xbf, 0x15, 0x00, 0x00, 0x00, 0xe8,
+    0xf0, 0x05, 0x00, 0x00, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31,
+    0xc9, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xba, 0x08, 0x00, 0x00, 0x00, 0x48,
+    0x89, 0xef, 0x4c, 0x89, 0xee, 0x48, 0xc7, 0x44, 0x24, 0x10, 0xfe, 0xff,
+    0xff, 0xff, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x08, 0x74, 0x11, 0x31, 0xd2,
+    0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x16, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xd6, 0x0f, 0x05, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0xb8, 0x39, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd7, 0x48, 0x89,
+    0xd6, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x0f, 0x88, 0x34, 0x04, 0x00, 0x00,
+    0x75, 0x5b, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xba,
+    0x08, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xef, 0x4c, 0x89, 0xee, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0x08, 0x0f, 0x84, 0x31, 0x05, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf,
+    0x3d, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x31, 0xd2, 0x45,
+    0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xd7, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x45, 0x31, 0xd2,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x48,
+    0xc7, 0x44, 0x24, 0x10, 0x05, 0x00, 0x00, 0x00, 0xba, 0x08, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xef, 0x4c, 0x89, 0xee, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0x08, 0x74, 0x11, 0x31, 0xd2, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x18,
+    0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0xbf, 0x19, 0x00, 0x00,
+    0x00, 0xe8, 0xf2, 0x04, 0x00, 0x00, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0,
+    0x45, 0x31, 0xc9, 0x31, 0xc0, 0xba, 0x08, 0x00, 0x00, 0x00, 0x48, 0x89,
+    0xef, 0x48, 0x89, 0xde, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x08, 0x0f, 0x84,
+    0x20, 0x04, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0,
+    0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x1a, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x48, 0xc7, 0x44, 0x24, 0x10, 0x90,
+    0x1a, 0x40, 0x00, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0x31, 0xd2, 0x41,
+    0xba, 0x08, 0x00, 0x00, 0x00, 0xb8, 0x0d, 0x00, 0x00, 0x00, 0xbf, 0x0a,
+    0x00, 0x00, 0x00, 0x4c, 0x89, 0xee, 0x48, 0xc7, 0x44, 0x24, 0x18, 0x00,
+    0x00, 0x00, 0x04, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xa0, 0x1a, 0x40, 0x00,
+    0x48, 0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48,
+    0x85, 0xc0, 0x74, 0x12, 0x45, 0x31, 0xd2, 0xb8, 0xe7, 0x00, 0x00, 0x00,
+    0xbf, 0x1e, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x31, 0xf6,
+    0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xc7, 0x05, 0x99,
+    0x29, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0x27, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xf7, 0x48, 0x89, 0xf2, 0x0f, 0x05, 0x49, 0x89, 0xc4, 0xb8,
+    0x39, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x89, 0xc2, 0x48, 0x85, 0xc0,
+    0x0f, 0x88, 0xf6, 0x02, 0x00, 0x00, 0x75, 0x25, 0x45, 0x31, 0xd2, 0x45,
+    0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0x3e, 0x00, 0x00, 0x00, 0xbe, 0x0a,
+    0x00, 0x00, 0x00, 0x4c, 0x89, 0xe7, 0x0f, 0x05, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xd7, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x45, 0x31, 0xd2,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0x31, 0xc0, 0xba, 0x08, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xef, 0x48, 0x89, 0xde, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0xfc, 0x0f, 0x84, 0x5d, 0x03, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf,
+    0x1c, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0xbf, 0x1d, 0x00,
+    0x00, 0x00, 0xe8, 0xb9, 0x03, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0x39, 0x00, 0x00, 0x00, 0x48,
+    0x89, 0xd7, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x49, 0x89, 0xc6, 0x48, 0x85,
+    0xc0, 0x0f, 0x88, 0x7d, 0x02, 0x00, 0x00, 0x75, 0x54, 0x45, 0x31, 0xd2,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x48,
+    0xc7, 0x44, 0x24, 0x10, 0x09, 0x00, 0x00, 0x00, 0xba, 0x08, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xef, 0x4c, 0x89, 0xee, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0x08, 0x74, 0x12, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x3e, 0x00, 0x00,
+    0x00, 0x4c, 0x89, 0xf6, 0x4c, 0x89, 0xf2, 0x0f, 0x05, 0x31, 0xd2, 0x45,
+    0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xd7, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x45, 0x31, 0xd2,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0x31, 0xc0, 0xba, 0x08, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xef, 0x48, 0x89, 0xde, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0x08, 0x0f, 0x84, 0x5d, 0x02, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2,
+    0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf,
+    0x20, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0xbf, 0x21, 0x00,
+    0x00, 0x00, 0xe8, 0xf9, 0x02, 0x00, 0x00, 0x41, 0xba, 0x08, 0x00, 0x00,
+    0x00, 0x45, 0x31, 0xc0, 0x31, 0xd2, 0x48, 0xc7, 0x44, 0x24, 0x10, 0x90,
+    0x1a, 0x40, 0x00, 0x45, 0x31, 0xc9, 0x4c, 0x89, 0xee, 0xb8, 0x0d, 0x00,
+    0x00, 0x00, 0x48, 0xc7, 0x44, 0x24, 0x18, 0x00, 0x00, 0x00, 0x14, 0xbf,
+    0x0a, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x44, 0x24, 0x20, 0xa0, 0x1a, 0x40,
+    0x00, 0x48, 0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    0x48, 0x85, 0xc0, 0x74, 0x12, 0x45, 0x31, 0xd2, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0xbf, 0x1e, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x31,
+    0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xc7, 0x05,
+    0xdc, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0x39, 0x00, 0x00,
+    0x00, 0x48, 0x89, 0xd7, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x49, 0x89, 0xc6,
+    0x48, 0x85, 0xc0, 0x0f, 0x88, 0x73, 0x01, 0x00, 0x00, 0x75, 0x66, 0x45,
+    0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0x3e, 0x00, 0x00,
+    0x00, 0xbe, 0x0a, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xf2,
+    0x0f, 0x05, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xba, 0x08, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xef, 0x4c, 0x89, 0xee, 0x48, 0xc7, 0x44, 0x24, 0x10, 0x0a,
+    0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x08, 0x74, 0x12, 0xb8,
+    0xe7, 0x00, 0x00, 0x00, 0xbf, 0x3f, 0x00, 0x00, 0x00, 0x4c, 0x89, 0xf6,
+    0x4c, 0x89, 0xf2, 0x0f, 0x05, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31,
+    0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd7,
+    0x48, 0x89, 0xd6, 0x0f, 0x05, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0x31, 0xc0, 0xba, 0x08, 0x00, 0x00, 0x00, 0x48, 0x89, 0xef,
+    0x48, 0x89, 0xde, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x08, 0x0f, 0x84, 0x01,
+    0x01, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0xbf, 0x23, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xd6, 0x0f, 0x05, 0xbf, 0x24, 0x00, 0x00, 0x00, 0xe8, 0xc5,
+    0x01, 0x00, 0x00, 0x31, 0xd2, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45,
+    0x31, 0xc9, 0xb8, 0x03, 0x00, 0x00, 0x00, 0x48, 0x89, 0xef, 0x48, 0x89,
+    0xd6, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x74, 0x0c, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0xbf, 0x25, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x31, 0xd2, 0x45, 0x31,
+    0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00,
+    0x48, 0x89, 0xd7, 0x48, 0x89, 0xd6, 0x0f, 0x05, 0x48, 0x83, 0xc4, 0x38,
+    0x5b, 0x5d, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0xc3, 0x0f,
+    0x1f, 0x44, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x24, 0x01, 0x0f, 0x85, 0xdc,
+    0xf9, 0xff, 0xff, 0xe9, 0xef, 0xf9, 0xff, 0xff, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0xbf, 0x17, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xe9, 0x18, 0xfc, 0xff,
+    0xff, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0xbf, 0x13, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xe9, 0x01, 0xfb, 0xff,
+    0xff, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0xbf, 0x1b, 0x00, 0x00, 0x00, 0x48, 0x89, 0xf2, 0x0f, 0x05, 0xe9,
+    0x1d, 0xfd, 0xff, 0xff, 0x0f, 0x1f, 0x40, 0x00, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0xbf, 0x1f, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xe9, 0xc8, 0xfd, 0xff,
+    0xff, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, 0xb8, 0xe7, 0x00, 0x00,
+    0x00, 0xbf, 0x22, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xe9, 0xe4, 0xfe, 0xff,
+    0xff, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x24,
+    0x0a, 0x0f, 0x85, 0xf4, 0xfe, 0xff, 0xff, 0x8b, 0x05, 0x27, 0x26, 0x00,
+    0x00, 0x83, 0xf8, 0x01, 0x0f, 0x85, 0xe5, 0xfe, 0xff, 0xff, 0xe9, 0xfa,
+    0xfe, 0xff, 0xff, 0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x48, 0x83, 0x3c, 0x24, 0x09, 0x0f, 0x85, 0x98, 0xfd, 0xff, 0xff, 0xe9,
+    0xad, 0xfd, 0xff, 0xff, 0x48, 0x83, 0x3c, 0x24, 0x05, 0x0f, 0x85, 0xd5,
+    0xfb, 0xff, 0xff, 0xe9, 0xea, 0xfb, 0xff, 0xff, 0x48, 0x83, 0x3c, 0x24,
+    0x2a, 0x0f, 0x85, 0x81, 0xfa, 0xff, 0xff, 0xe9, 0x96, 0xfa, 0xff, 0xff,
+    0x48, 0x83, 0x3c, 0x24, 0x0c, 0x0f, 0x85, 0x1d, 0xf8, 0xff, 0xff, 0xe9,
+    0x32, 0xf8, 0xff, 0xff, 0x8b, 0x05, 0xca, 0x25, 0x00, 0x00, 0x83, 0xf8,
+    0x01, 0x0f, 0x85, 0x94, 0xfc, 0xff, 0xff, 0xe9, 0xa9, 0xfc, 0xff, 0xff,
+    0x0f, 0x1f, 0x40, 0x00, 0x66, 0x83, 0x7c, 0x24, 0x0e, 0x05, 0x0f, 0x85,
+    0xb8, 0xf7, 0xff, 0xff, 0xe9, 0xcd, 0xf7, 0xff, 0xff, 0x0f, 0x1f, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x66, 0x83, 0x7c, 0x24, 0x0e, 0x04, 0x0f, 0x85,
+    0xde, 0xf6, 0xff, 0xff, 0xe9, 0xf3, 0xf6, 0xff, 0xff, 0x0f, 0x1f, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0x7c, 0x24, 0x10, 0xfe, 0x0f, 0x85,
+    0xc3, 0xfa, 0xff, 0xff, 0xe9, 0xd8, 0xfa, 0xff, 0xff, 0x0f, 0x1f, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0xf3, 0x0f, 0x1e, 0xfa, 0xc7, 0x05, 0x62, 0x25,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xc3, 0x90, 0xf3, 0x0f, 0x1e, 0xfa,
+    0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b, 0x90,
+    0x53, 0x45, 0x31, 0xd2, 0x89, 0xfb, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9,
+    0xb8, 0x3d, 0x00, 0x00, 0x00, 0x48, 0xc7, 0xc7, 0xff, 0xff, 0xff, 0xff,
+    0x31, 0xd2, 0xc7, 0x44, 0x24, 0xfc, 0xff, 0xff, 0xff, 0xff, 0x48, 0x8d,
+    0x74, 0x24, 0xfc, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x7e, 0x10, 0x8b, 0x44,
+    0x24, 0xfc, 0x89, 0xc2, 0xc1, 0xf8, 0x08, 0x83, 0xe2, 0x7f, 0x09, 0xc2,
+    0x74, 0x18, 0x31, 0xd2, 0x48, 0x63, 0xfb, 0x45, 0x31, 0xd2, 0x45, 0x31,
+    0xc0, 0x45, 0x31, 0xc9, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x48, 0x89, 0xd6,
+    0x0f, 0x05, 0x5b, 0xc3,
+];
+
+/// Unit-029 check: eventfd. Creation flags and the truncated
+/// unsigned-int initial value, descriptor shape (cloexec,
+/// O_RDWR status flags, anonymous-inode fstat, lseek, pipe
+/// size commands -EBADF), counter accumulation and reset,
+/// exact read/write size and fault errors in Linux's order
+/// (a faulting read still takes the counter, an empty
+/// nonblocking read is -EAGAIN before the fault), semaphore
+/// mode, the EVENTFD_MAX ceiling with -EINVAL for 2^64 - 1
+/// and -EAGAIN past it, dup sharing the counter, F_SETFL
+/// toggling O_NONBLOCK, poll/select readiness, and
+/// edge-triggered epoll in both directions (a second write
+/// to an undrained counter and a write of zero are new
+/// readable edges, a partial semaphore drain is not; a
+/// drain is a new writable edge, a small write is not).
+/// Then the ring-3 program runs as pid 1 for blocking,
+/// overflow, -EINTR and SA_RESTART. Every expectation was
+/// verified against the host Linux kernel first.
+fn eventfd_check() -> bool {
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !($cond) {
+                serial_write($msg);
+                return false;
+            }
+        };
+    }
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct EpollEvent {
+        events: u32,
+        data: u64,
+    }
+    fn create(initval: u64, flags: u64) -> i64 {
+        syscall(SYS_EVENTFD2, [initval, flags, 0, 0, 0, 0])
+    }
+    fn read_val(fd: i64) -> (i64, u64) {
+        let mut value = 0u64;
+        let n = sys(
+            SYS_READ,
+            fd as u64,
+            core::ptr::addr_of_mut!(value) as u64,
+            8,
+        );
+        (n, value)
+    }
+    fn write_val(fd: i64, value: u64) -> i64 {
+        sys(
+            SYS_WRITE,
+            fd as u64,
+            core::ptr::addr_of!(value) as u64,
+            8,
+        )
+    }
+    fn close(fd: i64) -> bool {
+        sys(SYS_CLOSE, fd as u64, 0, 0) == 0
+    }
+    fn poll_revents(fd: i64) -> (i64, u16) {
+        // struct pollfd: fd, events, revents.
+        let mut entry = [0u8; 8];
+        entry[0..4].copy_from_slice(&(fd as i32).to_le_bytes());
+        entry[4..6].copy_from_slice(&(POLLIN | POLLOUT).to_le_bytes());
+        let n = syscall(
+            SYS_POLL,
+            [entry.as_mut_ptr() as u64, 1, 0, 0, 0, 0],
+        );
+        (n, u16::from_le_bytes([entry[6], entry[7]]))
+    }
+
+    // Creation flags, truncated initial value, shape.
+    check!(
+        create(0, 2) == -EINVAL
+            && create(0, 0x4000) == -EINVAL
+            && create(0, u64::MAX) == -EINVAL,
+        "FerrumOS: eventfd flags mismatch\n"
+    );
+    let fd = create(0x1_0000_0005, O_NONBLOCK | O_CLOEXEC);
+    check!(fd >= 3, "FerrumOS: eventfd create failed\n");
+    check!(
+        sys(SYS_FCNTL, fd as u64, 1, 0) == 1,
+        "FerrumOS: eventfd cloexec mismatch\n"
+    );
+    check!(
+        sys(SYS_FCNTL, fd as u64, 3, 0) == (O_RDWR | O_NONBLOCK) as i64,
+        "FerrumOS: eventfd getfl mismatch\n"
+    );
+    let mut stat = [0u8; 144];
+    check!(
+        sys(SYS_FSTAT, fd as u64, stat.as_mut_ptr() as u64, 0) == 0
+            && u32::from_le_bytes([stat[24], stat[25], stat[26], stat[27]])
+                == 0o600,
+        "FerrumOS: eventfd fstat mismatch\n"
+    );
+    check!(
+        sys(SYS_LSEEK, fd as u64, 0, 0) == 0
+            && sys(SYS_FCNTL, fd as u64, 1032, 0) == -EBADF
+            && sys(SYS_FCNTL, fd as u64, 1031, 4096) == -EBADF,
+        "FerrumOS: eventfd lseek pipe-size mismatch\n"
+    );
+    // The initial value kept only its low 32 bits.
+    check!(
+        read_val(fd) == (8, 5),
+        "FerrumOS: eventfd initval truncation mismatch\n"
+    );
+    check!(
+        read_val(fd).0 == -EAGAIN,
+        "FerrumOS: eventfd empty read mismatch\n"
+    );
+    check!(
+        poll_revents(fd) == (1, POLLOUT),
+        "FerrumOS: eventfd poll empty mismatch\n"
+    );
+    check!(
+        write_val(fd, 5) == 8 && write_val(fd, 7) == 8,
+        "FerrumOS: eventfd write failed\n"
+    );
+    check!(
+        poll_revents(fd) == (1, POLLIN | POLLOUT),
+        "FerrumOS: eventfd poll ready mismatch\n"
+    );
+    // A read larger than 8 returns exactly 8 and the sum.
+    let mut wide = [0u64; 2];
+    check!(
+        sys(SYS_READ, fd as u64, wide.as_mut_ptr() as u64, 16) == 8
+            && wide[0] == 12,
+        "FerrumOS: eventfd wide read mismatch\n"
+    );
+    serial_write("FerrumOS: eventfd create counter OK\n");
+
+    // Exact size and fault errors, in Linux's order.
+    let mut value = 1u64;
+    check!(
+        sys(SYS_READ, fd as u64, core::ptr::addr_of_mut!(value) as u64, 7)
+            == -EINVAL
+            && sys(SYS_READ, fd as u64, core::ptr::addr_of_mut!(value) as u64, 0)
+                == -EINVAL
+            && sys(SYS_WRITE, fd as u64, core::ptr::addr_of!(value) as u64, 7)
+                == -EINVAL
+            && sys(SYS_WRITE, fd as u64, core::ptr::addr_of!(value) as u64, 0)
+                == -EINVAL
+            && sys(SYS_WRITE, fd as u64, core::ptr::addr_of!(value) as u64, 16)
+                == -EINVAL,
+        "FerrumOS: eventfd size mismatch\n"
+    );
+    check!(
+        sys(SYS_READ, 999, core::ptr::addr_of_mut!(value) as u64, 7) == -EBADF
+            && sys(SYS_WRITE, 999, core::ptr::addr_of!(value) as u64, 7)
+                == -EBADF,
+        "FerrumOS: eventfd badfd mismatch\n"
+    );
+    check!(
+        sys(SYS_READ, fd as u64, 0, 8) == -EAGAIN
+            && sys(SYS_READ, fd as u64, 0, 7) == -EINVAL
+            && sys(SYS_WRITE, fd as u64, 0, 8) == -EFAULT
+            && sys(SYS_WRITE, fd as u64, 0, 7) == -EINVAL,
+        "FerrumOS: eventfd fault order mismatch\n"
+    );
+    check!(write_val(fd, 2) == 8, "FerrumOS: eventfd rewrite failed\n");
+    check!(
+        sys(SYS_READ, fd as u64, 0, 8) == -EFAULT
+            && read_val(fd).0 == -EAGAIN,
+        "FerrumOS: eventfd faulting read kept counter\n"
+    );
+
+    // Semaphore mode, including the faulting-read decrement.
+    let sem = create(3, EFD_SEMAPHORE | O_NONBLOCK);
+    check!(sem >= 3, "FerrumOS: eventfd semaphore create failed\n");
+    check!(
+        sys(SYS_FCNTL, sem as u64, 3, 0) == (O_RDWR | O_NONBLOCK) as i64,
+        "FerrumOS: eventfd semaphore getfl mismatch\n"
+    );
+    check!(
+        sys(SYS_READ, sem as u64, 0, 8) == -EFAULT
+            && read_val(sem) == (8, 1)
+            && read_val(sem) == (8, 1)
+            && read_val(sem).0 == -EAGAIN,
+        "FerrumOS: eventfd semaphore read mismatch\n"
+    );
+    check!(close(sem), "FerrumOS: eventfd semaphore close failed\n");
+
+    // The counter ceiling.
+    check!(
+        write_val(fd, u64::MAX) == -EINVAL,
+        "FerrumOS: eventfd write max mismatch\n"
+    );
+    check!(
+        write_val(fd, EVENTFD_MAX) == 8
+            && poll_revents(fd) == (1, POLLIN)
+            && write_val(fd, 1) == -EAGAIN
+            && write_val(fd, 0) == 8
+            && read_val(fd) == (8, EVENTFD_MAX),
+        "FerrumOS: eventfd ceiling mismatch\n"
+    );
+    check!(
+        write_val(fd, EVENTFD_MAX - 1) == 8
+            && poll_revents(fd) == (1, POLLIN | POLLOUT)
+            && write_val(fd, 1) == 8
+            && write_val(fd, 1) == -EAGAIN
+            && read_val(fd) == (8, EVENTFD_MAX),
+        "FerrumOS: eventfd ceiling approach mismatch\n"
+    );
+    serial_write("FerrumOS: eventfd semaphore overflow OK\n");
+
+    // dup shares the counter; closing one name keeps it.
+    let dup_fd = sys(SYS_DUP, fd as u64, 0, 0);
+    check!(dup_fd >= 3, "FerrumOS: eventfd dup failed\n");
+    check!(
+        write_val(dup_fd, 9) == 8 && read_val(fd) == (8, 9),
+        "FerrumOS: eventfd dup sharing mismatch\n"
+    );
+    check!(close(fd), "FerrumOS: eventfd close failed\n");
+    check!(
+        write_val(dup_fd, 4) == 8 && read_val(dup_fd) == (8, 4),
+        "FerrumOS: eventfd dup after close mismatch\n"
+    );
+    check!(close(dup_fd), "FerrumOS: eventfd dup close failed\n");
+
+    // F_SETFL toggles O_NONBLOCK on a blocking eventfd.
+    let blk = syscall(SYS_EVENTFD, [0, 0, 0, 0, 0, 0]);
+    check!(
+        blk >= 3 && sys(SYS_FCNTL, blk as u64, 3, 0) == O_RDWR as i64,
+        "FerrumOS: eventfd old syscall mismatch\n"
+    );
+    check!(
+        sys(SYS_FCNTL, blk as u64, 4, O_NONBLOCK) == 0
+            && read_val(blk).0 == -EAGAIN
+            && sys(SYS_FCNTL, blk as u64, 4, 0) == 0
+            && sys(SYS_FCNTL, blk as u64, 3, 0) == O_RDWR as i64,
+        "FerrumOS: eventfd setfl mismatch\n"
+    );
+    check!(close(blk), "FerrumOS: eventfd blocking close failed\n");
+
+    // The instance limit is -ENFILE, and closing frees slots.
+    let mut many = [0i64; MAX_EVENTFDS];
+    let mut i = 0;
+    while i < MAX_EVENTFDS {
+        many[i] = create(0, O_NONBLOCK);
+        check!(many[i] >= 3, "FerrumOS: eventfd limit create failed\n");
+        i += 1;
+    }
+    check!(
+        create(0, O_NONBLOCK) == -ENFILE,
+        "FerrumOS: eventfd limit mismatch\n"
+    );
+    i = 0;
+    while i < MAX_EVENTFDS {
+        check!(close(many[i]), "FerrumOS: eventfd limit close failed\n");
+        i += 1;
+    }
+
+    // Edge-triggered epoll in both directions, and select.
+    let ep = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let ev_fd = create(0, O_NONBLOCK);
+    check!(ep >= 3 && ev_fd >= 3, "FerrumOS: eventfd epoll setup failed\n");
+    let mut event = EpollEvent {
+        events: EPOLLIN | EPOLLET,
+        data: 0xE1,
+    };
+    check!(
+        syscall(
+            SYS_EPOLL_CTL,
+            [ep as u64, EPOLL_CTL_ADD, ev_fd as u64,
+             core::ptr::addr_of!(event) as u64, 0, 0],
+        ) == 0,
+        "FerrumOS: eventfd epoll add failed\n"
+    );
+    let wait = |ep: i64| -> (i64, [EpollEvent; 2]) {
+        let mut out = [EpollEvent { events: 0, data: 0 }; 2];
+        let n = syscall(
+            SYS_EPOLL_WAIT,
+            [ep as u64, out.as_mut_ptr() as u64, 2, 0, 0, 0],
+        );
+        (n, out)
+    };
+    check!(wait(ep).0 == 0, "FerrumOS: eventfd epoll empty mismatch\n");
+    check!(write_val(ev_fd, 5) == 8, "FerrumOS: eventfd epoll write failed\n");
+    let (n, out) = wait(ep);
+    check!(
+        n == 1 && out[0].events == EPOLLIN && out[0].data == 0xE1,
+        "FerrumOS: eventfd epoll edge mismatch\n"
+    );
+    check!(wait(ep).0 == 0, "FerrumOS: eventfd epoll repeat mismatch\n");
+    check!(
+        write_val(ev_fd, 0) == 8 && wait(ep).0 == 1 && wait(ep).0 == 0,
+        "FerrumOS: eventfd epoll write-zero edge mismatch\n"
+    );
+    check!(
+        read_val(ev_fd) == (8, 5) && wait(ep).0 == 0,
+        "FerrumOS: eventfd epoll drained mismatch\n"
+    );
+    // select sees the same readiness.
+    let mut read_set = 1u64 << ev_fd;
+    let mut zero = [0i64; 2];
+    check!(
+        syscall(
+            SYS_SELECT,
+            [16, core::ptr::addr_of_mut!(read_set) as u64, 0, 0,
+             zero.as_mut_ptr() as u64, 0],
+        ) == 0 && read_set == 0,
+        "FerrumOS: eventfd select empty mismatch\n"
+    );
+    check!(write_val(ev_fd, 1) == 8, "FerrumOS: eventfd select write failed\n");
+    read_set = 1u64 << ev_fd;
+    check!(
+        syscall(
+            SYS_SELECT,
+            [16, core::ptr::addr_of_mut!(read_set) as u64, 0, 0,
+             zero.as_mut_ptr() as u64, 0],
+        ) == 1 && read_set == 1u64 << ev_fd,
+        "FerrumOS: eventfd select ready mismatch\n"
+    );
+    check!(read_val(ev_fd) == (8, 1), "FerrumOS: eventfd select drain failed\n");
+    check!(
+        close(ev_fd) && close(ep),
+        "FerrumOS: eventfd epoll close failed\n"
+    );
+
+    // A partial semaphore drain is no new readable edge.
+    let ep2 = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let sem2 = create(3, EFD_SEMAPHORE | O_NONBLOCK);
+    check!(ep2 >= 3 && sem2 >= 3, "FerrumOS: eventfd sem epoll setup failed\n");
+    event = EpollEvent {
+        events: EPOLLIN | EPOLLET,
+        data: 0xE2,
+    };
+    check!(
+        syscall(
+            SYS_EPOLL_CTL,
+            [ep2 as u64, EPOLL_CTL_ADD, sem2 as u64,
+             core::ptr::addr_of!(event) as u64, 0, 0],
+        ) == 0
+            && wait(ep2).0 == 1
+            && read_val(sem2) == (8, 1)
+            && wait(ep2).0 == 0
+            && write_val(sem2, 1) == 8
+            && wait(ep2).0 == 1,
+        "FerrumOS: eventfd semaphore edge mismatch\n"
+    );
+    check!(
+        close(sem2) && close(ep2),
+        "FerrumOS: eventfd sem epoll close failed\n"
+    );
+
+    // A drain is a new writable edge; a small write is not.
+    let ep3 = syscall(SYS_EPOLL_CREATE1, [0, 0, 0, 0, 0, 0]);
+    let out_fd = create(0, O_NONBLOCK);
+    check!(ep3 >= 3 && out_fd >= 3, "FerrumOS: eventfd out setup failed\n");
+    event = EpollEvent {
+        events: EPOLLOUT | EPOLLET,
+        data: 0xE3,
+    };
+    check!(
+        syscall(
+            SYS_EPOLL_CTL,
+            [ep3 as u64, EPOLL_CTL_ADD, out_fd as u64,
+             core::ptr::addr_of!(event) as u64, 0, 0],
+        ) == 0
+            && wait(ep3).0 == 1
+            && wait(ep3).0 == 0
+            && write_val(out_fd, 1) == 8
+            && wait(ep3).0 == 0
+            && write_val(out_fd, EVENTFD_MAX - 1) == 8
+            && wait(ep3).0 == 0
+            && read_val(out_fd) == (8, EVENTFD_MAX)
+            && wait(ep3).0 == 1
+            && wait(ep3).0 == 0,
+        "FerrumOS: eventfd writable edge mismatch\n"
+    );
+    check!(
+        close(out_fd) && close(ep3),
+        "FerrumOS: eventfd out close failed\n"
+    );
+    serial_write("FerrumOS: eventfd poll epoll OK\n");
+
+    // The ring-3 program: blocking, overflow, signals.
+    // SAFETY: interrupts are off and ring-3 setup from unit-022
+    // is in place; the scheduler contract above holds.
+    unsafe {
+        let Some((kind, status)) =
+            process_scheduler_layout(EVENTFD_CODE, b"eventfd", 0x4000, 8192)
+        else {
+            serial_write("FerrumOS: eventfd scheduler did not finish\n");
+            return false;
+        };
+        if kind != 1 || status != 0 {
+            serial_write("FerrumOS: eventfd program kind ");
+            serial_write_u64(kind);
+            serial_write(" status ");
+            serial_write_u64(status as u64);
+            serial_write("\n");
+            return false;
+        }
+        let next_pid = core::ptr::addr_of!(NEXT_PID).read_volatile();
+        let mut live = 0u64;
+        let mut i = 0;
+        while i < MAX_PROCS {
+            let proc = *core::ptr::addr_of!(PROCESSES[i]);
+            if proc.state == ProcState::Runnable
+                || proc.state == ProcState::Waiting
+                || proc.state == ProcState::Stopped
+                || (proc.state == ProcState::Zombie && proc.pid != 1)
+            {
+                live += 1;
+            }
+            i += 1;
+        }
+        let state = &*core::ptr::addr_of!(SYSCALL_STATE);
+        let open_pipes = state.pipes.iter().filter(|pipe| pipe.used).count();
+        let open_descs = state
+            .descs
+            .iter()
+            .filter(|desc| desc.used && desc.kind != DESC_FILE)
+            .count();
+        let open_epolls =
+            state.epolls.iter().filter(|inst| inst.used).count();
+        let open_eventfds =
+            state.eventfds.iter().filter(|efd| efd.used).count();
+        if next_pid != 7
+            || live != 0
+            || open_pipes != 0
+            || open_descs != 0
+            || open_epolls != 0
+            || open_eventfds != 0
+            || sys(SYS_GETPID, 0, 0, 0) != 1
+        {
+            serial_write("FerrumOS: eventfd process table not clean\n");
+            return false;
+        }
+        serial_write("FerrumOS: eventfd ring3 blocking OK\n");
+        serial_write("FerrumOS: unit-029 verified\n");
+        true
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -15108,6 +16086,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !pipe_capacity_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !eventfd_check() {
         debug_exit(0x11);
         halt_loop()
     }
