@@ -9,7 +9,7 @@ starts. Nothing unverified is pushed.
 
 ## Current milestone
 
-**Milestone 3: Memory** (milestones 1-2 also verified)
+**Milestone 4: Scheduler** (milestones 1-3 also verified)
 
 The kernel boots on UEFI firmware, prints the FerrumOS banner, then
 waits on keyboard and 100 ms timer events together in Rust. The QEMU

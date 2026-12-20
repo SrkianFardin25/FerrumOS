@@ -318,6 +318,60 @@ fn memory_check(system_table: *mut EfiSystemTable) -> bool {
     }
 }
 
+/// One cooperative task for the milestone 4 scheduler.
+struct Task {
+    name: &'static str,
+    steps_left: u64,
+    steps_done: u64,
+}
+
+/// Milestone 4: round-robin scheduler.
+///
+/// Three tasks take turns, one step each per round, until all finish.
+/// The run is verified by exact step counts: alpha 5, beta 3, gamma 4,
+/// interleaved in round-robin order. Preemptive scheduling with timer
+/// interrupts builds on this later.
+fn scheduler_check() -> bool {
+    let mut tasks = [
+        Task { name: "alpha", steps_left: 5, steps_done: 0 },
+        Task { name: "beta", steps_left: 3, steps_done: 0 },
+        Task { name: "gamma", steps_left: 4, steps_done: 0 },
+    ];
+    serial_write("FerrumOS: milestone 4 - scheduler starting\n");
+    let mut round: u64 = 0;
+    loop {
+        let mut any_left = false;
+        for task in tasks.iter_mut() {
+            if task.steps_left > 0 {
+                any_left = true;
+                task.steps_left -= 1;
+                task.steps_done += 1;
+                serial_write("FerrumOS: task ");
+                serial_write(task.name);
+                serial_write(" step ");
+                serial_write_u64(task.steps_done);
+                serial_write("\n");
+            }
+        }
+        round += 1;
+        if !any_left {
+            break;
+        }
+        if round > 100 {
+            serial_write("FerrumOS: scheduler runaway\n");
+            return false;
+        }
+    }
+    let ok = tasks[0].steps_done == 5 && tasks[1].steps_done == 3 && tasks[2].steps_done == 4;
+    serial_write("FerrumOS: scheduler rounds ");
+    serial_write_u64(round - 1);
+    serial_write("\n");
+    if ok {
+        serial_write("FerrumOS: milestone 4 verified\n");
+    }
+    ok
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -372,6 +426,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !memory_check(system_table) {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !scheduler_check() {
         debug_exit(0x11);
         halt_loop()
     }

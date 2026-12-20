@@ -31,6 +31,10 @@ EXPECTED = [
     "FerrumOS: pool 65536 bytes pattern OK",
     "FerrumOS: pages 16 x 4096 pattern OK",
     "milestone 3 verified",
+    "FerrumOS: task alpha step 5",
+    "FerrumOS: task beta step 3",
+    "FerrumOS: task gamma step 4",
+    "milestone 4 verified",
 ]
 
 
