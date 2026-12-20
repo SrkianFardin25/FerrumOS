@@ -11,7 +11,6 @@
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
-use ferrumos_common::println;
 
 use crate::cpu::gdt;
 
@@ -129,6 +128,11 @@ isr2:
 
     .global isr3
 isr3:
+        mov dx, 0x3f8
+        mov al, 0x31
+        out dx, al
+        mov al, 0x32
+        out dx, al
         push 0
         push 3
         jmp isr_common
@@ -439,21 +443,20 @@ pub unsafe fn init() {
 #[no_mangle]
 pub extern "C" fn exception_dispatch(frame: *const ExceptionFrame) {
     let frame = unsafe { &*frame };
-    match frame.vector {
-        3 => {
-            // A breakpoint is how the kernel checks that this whole path works: the handler
-            // runs, and returning puts the interrupted code back exactly as it was.
-            println!("FerrumOS kernel: breakpoint handled, continuing");
-        }
-        vector => {
-            println!(
-                "FerrumOS kernel: exception {} ({}) error {:#x} at rip {:#x}",
-                vector,
-                name(vector),
-                frame.error_code,
-                frame.rip
-            );
-            crate::cpu::die(0x13);
-        }
+    if frame.vector == 3 {
+        // A breakpoint is how the kernel checks that this whole path works: the handler
+        // runs, and returning puts the interrupted code back exactly as it was.
+        crate::fault::write_str("FerrumOS kernel: breakpoint handled, continuing\n");
+        return;
     }
+    crate::fault::write_str("FerrumOS kernel: exception ");
+    crate::fault::write_dec(frame.vector);
+    crate::fault::write_str(" (");
+    crate::fault::write_str(name(frame.vector));
+    crate::fault::write_str(") error ");
+    crate::fault::write_hex(frame.error_code);
+    crate::fault::write_str(" at rip ");
+    crate::fault::write_hex(frame.rip);
+    crate::fault::write_str("\n");
+    crate::cpu::die(0x13);
 }

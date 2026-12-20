@@ -1,0 +1,38 @@
+name: verify
+
+# The outside proof: a machine that is not ours, built from a fresh clone, running the same
+# script that is run by hand. If this is red, nothing in PROGRESS.md counts.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi,x86_64-unknown-none
+
+      - name: Install QEMU and the UEFI firmware
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+          qemu-system-x86_64 --version
+          ls /usr/share/OVMF/
+
+      - name: Verify
+        env:
+          # The runner has no usable /dev/kvm guarantee, so the machine is emulated in
+          # software. Slower, identical output.
+          BOOTS: "2"
+          QEMU_SYSTEM_X86_64: qemu-system-x86_64
+          OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+          OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
+        run: ./verify.sh

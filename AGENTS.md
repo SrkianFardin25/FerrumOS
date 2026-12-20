@@ -85,7 +85,19 @@ That name and email are the owner's own GitHub identity (account `SrkianFardin25
 are set in `git config user.name` / `user.email` for this clone. Do not change them, do not
 use a collaborator's account, and do not add a co-author or a tool name.
 
-## 10. Small commits
+## 10. Two places the work is checked
+
+The sandbox is where the work happens: fast cycles, QEMU and OVMF installed by hand, the
+loop of build, boot, look at the serial log.
+
+CI is the outside proof: `.github/workflows/verify.yml` runs `./verify.sh` on a clean GitHub
+runner for every push to `main` and every pull request, from a fresh clone, with nothing
+installed that the repository does not ask for. Its log is the evidence anyone can check
+without trusting this machine. It uses no secrets and no paid service.
+
+When the two disagree, CI is right and the sandbox is wrong.
+
+## 11. Small commits
 
 One unit of work per commit, imperative subject line, body explaining what was built and what the
 test proved. Commits carry the owner's identity as author and committer (see "Who commits"); no tool or

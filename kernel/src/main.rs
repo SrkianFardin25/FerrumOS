@@ -18,6 +18,7 @@
 extern crate alloc;
 
 mod cpu;
+mod fault;
 mod mm;
 
 use ferrumos_common::boot_info::{BootInfo, BOOT_INFO_MAGIC};
