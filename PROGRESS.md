@@ -44,11 +44,17 @@ Linux, with 20 consecutive boots producing identical output.
   merging, proven by allocating a thousand values, checking their sum, freeing them and
   allocating again.
 
+- Fault reporting: a fault no longer goes through the formatting path. Faults are written with
+  direct serial writes only (no formatting, no allocation, no locks), because printing through
+  the ordinary path from inside a fault handler was itself faulting. The handler prints the
+  vector, its name, the error code and the instruction pointer.
+
 ### In progress
 
-- The exception handlers: the table and the stubs exist and a breakpoint is delivered to our
-  handler, but the return path faults (general protection) before the handler's message
-  appears. Interrupts are masked and the boot path does not depend on this yet.
+- The return path from an exception handler. A breakpoint is delivered, the handler runs and
+  prints, but the `iretq` lands back on the `int3` instead of the instruction after it, so the
+  frame is not yet being restored exactly. Interrupts are masked and nothing in the boot path
+  depends on this.
 
 ### Not started
 - Disk driver (virtio-blk), read-only filesystem, ELF64 loader, ring 3 entry, system calls.
@@ -60,8 +66,8 @@ Linux, with 20 consecutive boots producing identical output.
 ### Known limits of what is proven now
 
 The kernel that runs today sets up its own descriptor tables, page tables and heap and then
-stops. Its exception path is known broken (see above): a breakpoint is delivered but the
-handler never reports back, so no fault can be diagnosed yet. The kernel still runs on the
+stops. Its exception path is half working (see above): faults are reported, but returning from a
+handler is not yet correct, so a fault that a handler continues from is still a fault. The kernel still runs on the
 firmware's ring-0 code segment: our own code selector is not loaded until the kernel first
 enters ring 3. There are no device drivers, no filesystem and no user mode: no Linux binary
 has run yet, and the disk the OS will use does not exist. The
@@ -82,3 +88,7 @@ the OVMF UEFI firmware.
     ./verify.sh
 
 It prints one PASS or FAIL line per claim above, with the evidence for each.
+
+CI runs the same script from a fresh clone on a GitHub runner for every push to `main` and
+every pull request: `.github/workflows/verify.yml`. That log is the proof nobody has to take
+this machine's word for.
