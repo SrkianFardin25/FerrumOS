@@ -5,6 +5,9 @@ proves it. Anything not yet proven says so.
 
 Last updated: 2026-12-20 (cycle 2).
 
+Commits are authored and committed by the repository owner, `Shaikh Fardin
+<152140625+SrkianFardin25@users.noreply.github.com>`.
+
 ## Milestone M1: prove the machine runs our own code
 
 Goal: `./verify.sh` from a fresh clone builds the kernel, boots it headless in QEMU, the

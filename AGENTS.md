@@ -75,8 +75,18 @@ Updated in the same commit as the change it describes. It is a status report, no
 is done and proven, what is in progress, what is not started, what is known broken. No inflation,
 no "mostly working".
 
-## 9. Small commits
+## 9. Who commits
+
+Every commit in this repository is authored and committed by the repository owner:
+
+    Shaikh Fardin <152140625+SrkianFardin25@users.noreply.github.com>
+
+That name and email are the owner's own GitHub identity (account `SrkianFardin25`), and they
+are set in `git config user.name` / `user.email` for this clone. Do not change them, do not
+use a collaborator's account, and do not add a co-author or a tool name.
+
+## 10. Small commits
 
 One unit of work per commit, imperative subject line, body explaining what was built and what the
-test proved. Commits carry the repository account as author and committer; no tool or assistant
-attribution anywhere in the history, the code, or the messages.
+test proved. Commits carry the owner's identity as author and committer (see "Who commits"); no tool or
+assistant attribution anywhere in the history, the code, or the messages.
