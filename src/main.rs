@@ -591,6 +591,88 @@ fn shell_check(system_table: *mut EfiSystemTable) -> bool {
     }
 }
 
+/// Internet checksum (RFC 1071) over a byte slice.
+fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Milestone 8: network packet stack core.
+///
+/// Build an Ethernet + IPv4 + UDP packet in Rust, then parse it back
+/// and verify every field and the IP header checksum. A real NIC
+/// driver sends these packets later; the protocol logic is here.
+fn network_check() -> bool {
+    let payload = b"FerrumOS ping";
+    let udp_len = 8 + payload.len();
+    let ip_len = 20 + udp_len;
+    let frame_len = 14 + ip_len;
+    let mut frame = [0u8; 128];
+
+    // Ethernet: dst MAC, src MAC, EtherType IPv4.
+    frame[0..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+    frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+
+    // IPv4 header.
+    let ip = 14;
+    frame[ip] = 0x45; // Version 4, header length 5 words.
+    frame[ip + 2..ip + 4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    frame[ip + 8] = 64; // TTL.
+    frame[ip + 9] = 17; // Protocol UDP.
+    frame[ip + 12..ip + 16].copy_from_slice(&[10, 0, 2, 15]);
+    frame[ip + 16..ip + 20].copy_from_slice(&[10, 0, 2, 2]);
+    let checksum = internet_checksum(&frame[ip..ip + 20]);
+    frame[ip + 10..ip + 12].copy_from_slice(&checksum.to_be_bytes());
+
+    // UDP header + payload.
+    let udp = ip + 20;
+    frame[udp..udp + 2].copy_from_slice(&12345u16.to_be_bytes());
+    frame[udp + 2..udp + 4].copy_from_slice(&53u16.to_be_bytes());
+    frame[udp + 4..udp + 6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    frame[udp + 8..udp + 8 + payload.len()].copy_from_slice(payload);
+
+    // Parse it back and verify.
+    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let version = frame[ip] >> 4;
+    let protocol = frame[ip + 9];
+    let parsed_ip_len = u16::from_be_bytes([frame[ip + 2], frame[ip + 3]]) as usize;
+    let checksum_ok = internet_checksum(&frame[ip..ip + 20]) == 0;
+    let src_port = u16::from_be_bytes([frame[udp], frame[udp + 1]]);
+    let dst_port = u16::from_be_bytes([frame[udp + 2], frame[udp + 3]]);
+    let payload_ok = &frame[udp + 8..frame_len] == payload;
+
+    serial_write("FerrumOS: packet frame ");
+    serial_write_u64(frame_len as u64);
+    serial_write(" bytes, IP checksum ");
+    serial_write(if checksum_ok { "OK\n" } else { "FAILED\n" });
+
+    let ok = ethertype == 0x0800
+        && version == 4
+        && protocol == 17
+        && parsed_ip_len == ip_len
+        && checksum_ok
+        && src_port == 12345
+        && dst_port == 53
+        && payload_ok;
+    if ok {
+        serial_write("FerrumOS: UDP 12345 -> 53 payload OK\n");
+        serial_write("FerrumOS: milestone 8 verified\n");
+    }
+    ok
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -661,6 +743,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !shell_check(system_table) {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !network_check() {
         debug_exit(0x11);
         halt_loop()
     }

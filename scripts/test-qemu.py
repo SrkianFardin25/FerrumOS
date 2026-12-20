@@ -46,6 +46,9 @@ EXPECTED = [
     "ferrum$ echo ferrum",
     "FerrumOS 0.1.0",
     "milestone 7 verified",
+    "IP checksum OK",
+    "FerrumOS: UDP 12345 -> 53 payload OK",
+    "milestone 8 verified",
 ]
 
 
