@@ -148,6 +148,16 @@ EXPECTED = [
     "FerrumOS: signal execve reset preserve OK",
     "FerrumOS: signal SIGSEGV SIGKILL group OK",
     "unit-024 verified",
+    "FerrumOS: pipe basic nonblock packet OK",
+    "FerrumOS: pipe fork blocking read EOF OK",
+    "FerrumOS: pipe blocking write atomic OK",
+    "FerrumOS: pipe large write partial OK",
+    "FerrumOS: pipe nonblock full EAGAIN OK",
+    "FerrumOS: pipe SIGPIPE EPIPE OK",
+    "FerrumOS: pipe signal EINTR restart OK",
+    "FerrumOS: pipe cloexec exec OK",
+    "FerrumOS: pipe EMFILE recovery OK",
+    "unit-025 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
