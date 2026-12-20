@@ -33,8 +33,8 @@ Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 ## Next
 
-- mm/ — memory management. User approved starting mm/ on
-  2026-12-20.
+- fs/ — filesystems. New top-level folder: waiting for user
+  approval before starting.
 
 ## Order of work
 
@@ -74,6 +74,7 @@ CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 | arch/x86/kernel/ | eb9b22a | G1-G5, verify 3x (build, clippy, QEMU boot) |
 | init/ | 7e83f87 | G1-G5, verify 3x (build, clippy, QEMU boot); do_mounts/initramfs parked |
 | kernel/ | c852854 | G1-G5, verify 3x (build, clippy, QEMU boot); vruntime fairness 209/69/23 (nice -5/0/5, 30 ticks), context switch ~620 TSC cycles measured in QEMU; user processes parked |
+| mm/ | 66bf7a3 | G1-G5, verify 3x (build, clippy, QEMU boot); buddy alloc+free ~705 TSC cycles, kmalloc+kfree ~710 TSC cycles measured in QEMU |
 
 ## Parked
 
@@ -4869,7 +4870,7 @@ linux-7.3.10/
 │       ├── common/
 │       ├── compress/
 │       └── decompress/
-├── mm/
+├── mm/ ✓
 │   ├── damon/
 │   │   └── tests/
 │   ├── kasan/
