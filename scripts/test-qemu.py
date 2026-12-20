@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -94,6 +95,14 @@ EXPECTED = [
     "FerrumOS: virtio-net ICMP echo request sent OK",
     "FerrumOS: virtio-net ICMP echo reply OK",
     "unit-017 verified",
+    "FerrumOS: TCP SYN sent OK",
+    "FerrumOS: TCP SYN-ACK received OK",
+    "FerrumOS: TCP connection established OK",
+    "FerrumOS: TCP data sent OK",
+    "FerrumOS: TCP data reply OK",
+    "FerrumOS: TCP FIN sent OK",
+    "FerrumOS: TCP close complete OK",
+    "unit-018 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
@@ -109,6 +118,51 @@ EXPECTED_BOOT2 = [
     "FerrumOS: diskfs persist across reboot OK",
     "FerrumOS: diskfs boot count 2 OK",
 ]
+
+
+TCP_PORT = 18018
+TCP_REQUEST = b"FerrumOS TCP hello\n"
+TCP_REPLY = b"FerrumOS TCP reply\n"
+
+
+def tcp_server():
+    """Real TCP peer for unit-018, on the host side of the wire.
+
+    The guest connects to 10.0.2.2:18018, which QEMU user networking
+    delivers to this server. It answers only the exact request, then
+    waits for the guest's FIN (EOF) before closing its side, so the
+    guest must complete a genuine handshake, data exchange and close
+    against the host TCP stack. Serves both boots.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("0.0.0.0", TCP_PORT))
+        listener.listen(4)
+        listener.settimeout(120)
+        while True:
+            try:
+                conn, _addr = listener.accept()
+            except (OSError, socket.timeout):
+                return
+            with conn:
+                conn.settimeout(30)
+                try:
+                    data = b""
+                    while not data.endswith(b"\n"):
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    if data != TCP_REQUEST:
+                        print(f"TCP server: unexpected request {data!r}")
+                        continue
+                    conn.sendall(TCP_REPLY)
+                    # Wait for the guest FIN: recv returns b"" at EOF.
+                    while conn.recv(4096):
+                        pass
+                    print("TCP server: request answered, guest FIN seen")
+                except OSError as exc:
+                    print(f"TCP server: connection error {exc}")
 
 
 def run_boot(label, disk_img):
@@ -250,6 +304,9 @@ def main():
     # Fresh 4 MiB raw disk for the virtio-blk driver (8192 sectors).
     # Boot 1 formats the disk filesystem on it; boot 2 reuses the
     # exact same image, so unit-016 persistence is proven for real.
+    threading.Thread(target=tcp_server, daemon=True).start()
+    time.sleep(0.5)
+
     disk_img = os.path.join(ROOT, "target/disk.img")
     with open(disk_img, "wb") as f:
         f.truncate(4 * 1024 * 1024)

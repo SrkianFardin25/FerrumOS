@@ -3413,10 +3413,325 @@ fn virtio_net_check() -> bool {
         {
             serial_write("FerrumOS: virtio-net ICMP echo reply OK\n");
             serial_write("FerrumOS: unit-017 verified\n");
-            return true;
+            // Unit-018 continues on the same live NIC: a real TCP
+            // connection to a server on the host side of the wire.
+            return tcp_check(&mut net, gateway_mac);
         }
     }
     serial_write("FerrumOS: virtio-net ICMP echo reply not seen\n");
+    false
+}
+
+/// Unit-018: TCP stack — connection, data, close (RFC 9293).
+///
+/// FerrumOS is the TCP client. It opens a connection from
+/// 10.0.2.15:49152 to 10.0.2.2:18018, where the QEMU harness runs a
+/// real TCP server on the host side of the virtio-net wire, so the
+/// peer is the host's own TCP implementation (the differential
+/// reference, as in Linux): a three-way handshake (SYN, SYN-ACK,
+/// ACK), one data segment each way with cumulative acknowledgements
+/// and exact payload checks, then an orderly close (FIN, ACK of the
+/// FIN, the peer's FIN, final ACK). Sequence numbers follow the RFC:
+/// SYN and FIN each consume one sequence number, data consumes one
+/// per byte. Every segment carries a correct checksum over the IPv4
+/// pseudo-header plus the segment, and every received segment is
+/// checksum-verified before it is believed. Nothing is looped back
+/// inside the kernel; if the host server never answers, the unit
+/// fails instead of passing.
+const TCP_LOCAL_PORT: u16 = 49152;
+const TCP_REMOTE_PORT: u16 = 18018;
+const TCP_FLAG_FIN: u8 = 0x01;
+const TCP_FLAG_SYN: u8 = 0x02;
+const TCP_FLAG_PSH: u8 = 0x08;
+const TCP_FLAG_ACK: u8 = 0x10;
+const TCP_INITIAL_SEQ: u32 = 0x4645_0001;
+const TCP_MAX_PAYLOAD: usize = 64;
+
+/// TCP checksum over the IPv4 pseudo-header and the segment
+/// (RFC 9293 section 3.1). With the checksum field already filled
+/// in, a correct segment checksums to zero.
+fn tcp_checksum(src_ip: &[u8; 4], dst_ip: &[u8; 4], segment: &[u8]) -> u16 {
+    let mut buffer = [0u8; 12 + 1514];
+    buffer[0..4].copy_from_slice(src_ip);
+    buffer[4..8].copy_from_slice(dst_ip);
+    buffer[9] = 6; // Protocol TCP.
+    buffer[10..12].copy_from_slice(&(segment.len() as u16).to_be_bytes());
+    buffer[12..12 + segment.len()].copy_from_slice(segment);
+    internet_checksum(&buffer[..12 + segment.len()])
+}
+
+/// Send one TCP segment to the gateway peer. `with_mss` adds the
+/// maximum-segment-size option a SYN carries. Returns false when the
+/// NIC refuses the frame.
+fn tcp_send(
+    net: &mut VirtioNet,
+    gateway_mac: [u8; 6],
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+    with_mss: bool,
+) -> bool {
+    if payload.len() > TCP_MAX_PAYLOAD {
+        return false;
+    }
+    let tcp_header_len = if with_mss { 24 } else { 20 };
+    let ip_len = 20 + tcp_header_len + payload.len();
+    let mut frame = [0u8; 14 + 20 + 24 + TCP_MAX_PAYLOAD];
+    frame[0..6].copy_from_slice(&gateway_mac);
+    frame[6..12].copy_from_slice(&net.mac);
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = 14;
+    frame[ip] = 0x45;
+    frame[ip + 2..ip + 4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    frame[ip + 4..ip + 6].copy_from_slice(&0x4646u16.to_be_bytes());
+    frame[ip + 8] = 64; // TTL.
+    frame[ip + 9] = 6; // Protocol TCP.
+    frame[ip + 12..ip + 16].copy_from_slice(&NET_GUEST_IP);
+    frame[ip + 16..ip + 20].copy_from_slice(&NET_GATEWAY_IP);
+    let ip_checksum = internet_checksum(&frame[ip..ip + 20]);
+    frame[ip + 10..ip + 12].copy_from_slice(&ip_checksum.to_be_bytes());
+    let tcp = ip + 20;
+    frame[tcp..tcp + 2].copy_from_slice(&TCP_LOCAL_PORT.to_be_bytes());
+    frame[tcp + 2..tcp + 4].copy_from_slice(&TCP_REMOTE_PORT.to_be_bytes());
+    frame[tcp + 4..tcp + 8].copy_from_slice(&seq.to_be_bytes());
+    frame[tcp + 8..tcp + 12].copy_from_slice(&ack.to_be_bytes());
+    frame[tcp + 12] = ((tcp_header_len / 4) as u8) << 4;
+    frame[tcp + 13] = flags;
+    frame[tcp + 14..tcp + 16].copy_from_slice(&4096u16.to_be_bytes());
+    if with_mss {
+        frame[tcp + 20] = 2; // Option: maximum segment size.
+        frame[tcp + 21] = 4; // Option length.
+        frame[tcp + 22..tcp + 24].copy_from_slice(&1460u16.to_be_bytes());
+    }
+    let payload_at = tcp + tcp_header_len;
+    frame[payload_at..payload_at + payload.len()].copy_from_slice(payload);
+    let segment_len = tcp_header_len + payload.len();
+    let checksum = tcp_checksum(
+        &NET_GUEST_IP,
+        &NET_GATEWAY_IP,
+        &frame[tcp..tcp + segment_len],
+    );
+    frame[tcp + 16..tcp + 18].copy_from_slice(&checksum.to_be_bytes());
+    net.send(&frame[..14 + ip_len])
+}
+
+/// One validated TCP segment received from the peer.
+struct TcpSegment {
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload_len: usize,
+    payload: [u8; TCP_MAX_PAYLOAD],
+}
+
+/// Wait for the next TCP segment of this connection, ignoring other
+/// traffic on the wire. A segment is only returned after its
+/// Ethernet, IPv4 and TCP fields and both checksums check out.
+fn tcp_recv(net: &mut VirtioNet, gateway_mac: [u8; 6]) -> Option<TcpSegment> {
+    let mut frame = [0u8; 1514];
+    for _ in 0..16 {
+        let len = net.recv(&mut frame)?;
+        let ip = 14;
+        if len < ip + 20
+            || frame[0..6] != net.mac
+            || frame[6..12] != gateway_mac
+            || frame[12..14] != 0x0800u16.to_be_bytes()
+            || frame[ip] >> 4 != 4
+            || frame[ip + 9] != 6
+            || frame[ip + 12..ip + 16] != NET_GATEWAY_IP
+            || frame[ip + 16..ip + 20] != NET_GUEST_IP
+            || internet_checksum(&frame[ip..ip + 20]) != 0
+        {
+            continue;
+        }
+        let ip_header_len = ((frame[ip] & 0x0F) as usize) * 4;
+        let ip_total_len = u16::from_be_bytes([frame[ip + 2], frame[ip + 3]]) as usize;
+        if ip_header_len < 20 || ip_total_len < ip_header_len + 20 || ip + ip_total_len > len {
+            continue;
+        }
+        let tcp = ip + ip_header_len;
+        let tcp_header_len = ((frame[tcp + 12] >> 4) as usize) * 4;
+        if tcp_header_len < 20 || ip_header_len + tcp_header_len > ip_total_len {
+            continue;
+        }
+        let segment_len = ip_total_len - ip_header_len;
+        if frame[tcp..tcp + 2] != TCP_REMOTE_PORT.to_be_bytes()
+            || frame[tcp + 2..tcp + 4] != TCP_LOCAL_PORT.to_be_bytes()
+            || tcp_checksum(
+                &NET_GATEWAY_IP,
+                &NET_GUEST_IP,
+                &frame[tcp..tcp + segment_len],
+            ) != 0
+        {
+            continue;
+        }
+        let payload_len = segment_len - tcp_header_len;
+        if payload_len > TCP_MAX_PAYLOAD {
+            continue;
+        }
+        let mut payload = [0u8; TCP_MAX_PAYLOAD];
+        payload[..payload_len]
+            .copy_from_slice(&frame[tcp + tcp_header_len..tcp + segment_len]);
+        return Some(TcpSegment {
+            seq: u32::from_be_bytes([frame[tcp + 4], frame[tcp + 5], frame[tcp + 6], frame[tcp + 7]]),
+            ack: u32::from_be_bytes([
+                frame[tcp + 8],
+                frame[tcp + 9],
+                frame[tcp + 10],
+                frame[tcp + 11],
+            ]),
+            flags: frame[tcp + 13],
+            payload_len,
+            payload,
+        });
+    }
+    None
+}
+
+/// Unit-018 check: handshake, one data segment each way, orderly
+/// close, all against the real TCP server across the NIC.
+fn tcp_check(net: &mut VirtioNet, gateway_mac: [u8; 6]) -> bool {
+    // SYN: the handshake opens with our initial sequence number.
+    if !tcp_send(
+        net,
+        gateway_mac,
+        TCP_INITIAL_SEQ,
+        0,
+        TCP_FLAG_SYN,
+        &[],
+        true,
+    ) {
+        serial_write("FerrumOS: TCP SYN send failed\n");
+        return false;
+    }
+    serial_write("FerrumOS: TCP SYN sent OK\n");
+
+    // SYN-ACK: the peer acknowledges our SYN (initial seq + 1) and
+    // offers its own initial sequence number.
+    let mut remote_seq: Option<u32> = None;
+    for _ in 0..8 {
+        let segment = match tcp_recv(net, gateway_mac) {
+            Some(segment) => segment,
+            None => return false,
+        };
+        if segment.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK) == TCP_FLAG_SYN | TCP_FLAG_ACK
+            && segment.ack == TCP_INITIAL_SEQ.wrapping_add(1)
+        {
+            remote_seq = Some(segment.seq);
+            break;
+        }
+    }
+    let remote_isn = match remote_seq {
+        Some(seq) => seq,
+        None => {
+            serial_write("FerrumOS: TCP SYN-ACK not seen\n");
+            return false;
+        }
+    };
+    serial_write("FerrumOS: TCP SYN-ACK received OK\n");
+
+    // ACK completes the handshake; the connection is established.
+    let local_seq = TCP_INITIAL_SEQ.wrapping_add(1);
+    let mut remote_next = remote_isn.wrapping_add(1);
+    if !tcp_send(net, gateway_mac, local_seq, remote_next, TCP_FLAG_ACK, &[], false) {
+        serial_write("FerrumOS: TCP handshake ACK send failed\n");
+        return false;
+    }
+    serial_write("FerrumOS: TCP connection established OK\n");
+
+    // One data segment to the server.
+    let request = b"FerrumOS TCP hello\n";
+    if !tcp_send(
+        net,
+        gateway_mac,
+        local_seq,
+        remote_next,
+        TCP_FLAG_PSH | TCP_FLAG_ACK,
+        request,
+        false,
+    ) {
+        serial_write("FerrumOS: TCP data send failed\n");
+        return false;
+    }
+    serial_write("FerrumOS: TCP data sent OK\n");
+    let after_data_seq = local_seq.wrapping_add(request.len() as u32);
+
+    // The server's reply: exact payload, in sequence, acknowledging
+    // every byte we sent. A bare ACK of our data may arrive first.
+    let reply = b"FerrumOS TCP reply\n";
+    let mut got_reply = false;
+    for _ in 0..8 {
+        let segment = match tcp_recv(net, gateway_mac) {
+            Some(segment) => segment,
+            None => return false,
+        };
+        if segment.flags & TCP_FLAG_ACK == 0 || segment.ack != after_data_seq {
+            continue;
+        }
+        if segment.payload_len == 0 {
+            continue; // Bare ACK of our data; reply still coming.
+        }
+        if segment.seq == remote_next && &segment.payload[..segment.payload_len] == reply {
+            remote_next = remote_next.wrapping_add(reply.len() as u32);
+            got_reply = true;
+            break;
+        }
+    }
+    if !got_reply {
+        serial_write("FerrumOS: TCP data reply not seen\n");
+        return false;
+    }
+    serial_write("FerrumOS: TCP data reply OK\n");
+
+    // FIN closes our side; it consumes one sequence number and also
+    // acknowledges the reply.
+    if !tcp_send(
+        net,
+        gateway_mac,
+        after_data_seq,
+        remote_next,
+        TCP_FLAG_FIN | TCP_FLAG_ACK,
+        &[],
+        false,
+    ) {
+        serial_write("FerrumOS: TCP FIN send failed\n");
+        return false;
+    }
+    serial_write("FerrumOS: TCP FIN sent OK\n");
+    let after_fin_seq = after_data_seq.wrapping_add(1);
+
+    // The peer acknowledges our FIN and sends its own FIN; our final
+    // ACK completes the close.
+    for _ in 0..8 {
+        let segment = match tcp_recv(net, gateway_mac) {
+            Some(segment) => segment,
+            None => return false,
+        };
+        if segment.flags & TCP_FLAG_FIN != 0
+            && segment.flags & TCP_FLAG_ACK != 0
+            && segment.seq == remote_next
+            && segment.ack == after_fin_seq
+        {
+            let final_ack = remote_next.wrapping_add(1);
+            if !tcp_send(
+                net,
+                gateway_mac,
+                after_fin_seq,
+                final_ack,
+                TCP_FLAG_ACK,
+                &[],
+                false,
+            ) {
+                serial_write("FerrumOS: TCP final ACK send failed\n");
+                return false;
+            }
+            serial_write("FerrumOS: TCP close complete OK\n");
+            serial_write("FerrumOS: unit-018 verified\n");
+            return true;
+        }
+    }
+    serial_write("FerrumOS: TCP peer FIN not seen\n");
     false
 }
 
