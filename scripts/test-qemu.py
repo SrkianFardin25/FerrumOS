@@ -206,6 +206,10 @@ EXPECTED = [
     "FerrumOS: memfd read write truncate OK",
     "FerrumOS: memfd ring3 anonymous file OK",
     "unit-033 verified",
+    "FerrumOS: pidfd open send OK",
+    "FerrumOS: pidfd descriptor waitid OK",
+    "FerrumOS: pidfd ring3 process OK",
+    "unit-034 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
