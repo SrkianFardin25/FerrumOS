@@ -1,0 +1,12 @@
+[package]
+name = "ferrumos-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "The FerrumOS kernel"
+
+[[bin]]
+name = "ferrumos-kernel"
+path = "src/main.rs"
+
+[dependencies]
+ferrumos-common = { path = "../common" }

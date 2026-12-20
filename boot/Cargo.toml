@@ -9,3 +9,4 @@ name = "BOOTX64"
 path = "src/main.rs"
 
 [dependencies]
+ferrumos-common = { path = "../common" }

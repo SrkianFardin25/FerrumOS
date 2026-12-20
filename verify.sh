@@ -38,13 +38,13 @@ echo "-- firmware:  $OVMF_CODE"
 # --- 1. everything builds -------------------------------------------------------------
 echo
 echo "== build"
-if cargo build --release --target x86_64-unknown-uefi -p ferrumos-boot; then
-    ok "the UEFI loader builds"
+if scripts/build.sh; then
+    ok "the loader and the kernel build from source"
 else
-    bad "the UEFI loader does not build"
+    bad "the build failed"
+    echo "== summary: $passed passed, $failed failed"
+    exit 1
 fi
-
-cp -f target/x86_64-unknown-uefi/release/BOOTX64.efi "$BUILD_DIR/esp/EFI/BOOT/BOOTX64.EFI"
 
 # --- 2. the firmware reaches our loader ----------------------------------------------
 echo
@@ -60,10 +60,31 @@ else
     echo "-----------------------"
 fi
 
-if grep -q "FerrumOS loader: stage 1 ok" "$BUILD_DIR/boot-1.log"; then
-    ok "the loader reaches its end of stage 1"
+if grep -q "FerrumOS loader: kernel image .* bytes read from the boot disk" "$BUILD_DIR/boot-1.log"; then
+    ok "the loader reads the kernel image from the boot disk"
 else
-    bad "the loader did not reach the end of stage 1"
+    bad "the loader did not read the kernel image from the boot disk"
+fi
+
+if grep -q "FerrumOS kernel: entered" "$BUILD_DIR/boot-1.log"; then
+    ok "the kernel runs: the loader handed it the machine"
+else
+    bad "the kernel never ran"
+    echo "---- serial output ----"
+    cat "$BUILD_DIR/boot-1.log"
+    echo "-----------------------"
+fi
+
+if [ "$(cat "$BUILD_DIR/boot-1.log.status" 2>/dev/null)" = "33" ]; then
+    ok "the run ended the way the kernel meant it to (clean exit from the guest)"
+else
+    bad "the run did not end cleanly (status $(cat "$BUILD_DIR/boot-1.log.status" 2>/dev/null))"
+fi
+
+if grep -q "FerrumOS kernel: stage 2 ok" "$BUILD_DIR/boot-1.log"; then
+    ok "the kernel accepts the handoff and reports the machine's memory"
+else
+    bad "the kernel did not finish its startup"
 fi
 
 # --- 3. boots are deterministic -------------------------------------------------------
@@ -71,12 +92,17 @@ if [ "$BOOTS" -gt 1 ]; then
     echo
     echo "== determinism ($BOOTS boots)"
     same=1
+    # Only what our own code prints is compared: the firmware's messages before our first
+    # marker are not ours to keep stable.
+    ours() { awk '/FerrumOS loader: UEFI entry reached/,0' "$1"; }
+    ours "$BUILD_DIR/boot-1.log" >"$BUILD_DIR/boot-1.ours"
     for i in $(seq 2 "$BOOTS"); do
         scripts/run-qemu.sh "$BUILD_DIR/boot-$i.log"
-        if ! cmp -s "$BUILD_DIR/boot-1.log" "$BUILD_DIR/boot-$i.log"; then
+        ours "$BUILD_DIR/boot-$i.log" >"$BUILD_DIR/boot-$i.ours"
+        if ! cmp -s "$BUILD_DIR/boot-1.ours" "$BUILD_DIR/boot-$i.ours"; then
             same=0
             bad "boot $i differs from boot 1"
-            diff -u "$BUILD_DIR/boot-1.log" "$BUILD_DIR/boot-$i.log" | head -40
+            diff -u "$BUILD_DIR/boot-1.ours" "$BUILD_DIR/boot-$i.ours" | head -40
         fi
     done
     if [ "$same" -eq 1 ]; then

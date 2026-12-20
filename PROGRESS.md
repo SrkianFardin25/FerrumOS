@@ -3,7 +3,7 @@
 Status of the real work, kept honest: a line is only here once a script in this repository
 proves it. Anything not yet proven says so.
 
-Last updated: 2026-12-20 (cycle 1).
+Last updated: 2026-12-20 (cycle 2).
 
 ## Milestone M1: prove the machine runs our own code
 
@@ -25,17 +25,21 @@ Linux, with 20 consecutive boots producing identical output.
   does not depend on the firmware's console.
 - Deterministic harness: the machine runs with no display and no monitor, and a finished
   run exits through the emulator's debug-exit port instead of being killed by a timeout.
+  Five consecutive boots produce identical output (the harness compares only what our own
+  code prints, and the guest's exit status is checked, not assumed).
+- Kernel handoff: the loader finds the kernel on the boot disk through the firmware's file
+  system, reads it, places its segments at the link address, builds the handoff structure
+  from the firmware's memory map, leaves boot services and jumps into the kernel with the
+  structure in the first argument register.
+- Kernel entry: the kernel starts on its own stack, checks the handoff magic, and reports
+  its own image size and the machine's usable memory. Proven by `verify.sh`.
 
 ### In progress
 
-- Kernel handoff: loading the kernel image off the boot disk through the firmware's file
-  protocol, building the handoff structure (memory map, framebuffer, kernel entry), leaving
-  boot services and jumping into the kernel.
+- Kernel CPU setup: own GDT with ring-3 segments and a TSS, own IDT with exception
+  handlers, own page tables, physical frame allocator, kernel heap.
 
 ### Not started
-
-- Kernel proper: own GDT, IDT, exception handling, higher-half paging, physical frame
-  allocator, kernel heap.
 - Disk driver (virtio-blk), read-only filesystem, ELF64 loader, ring 3 entry, system calls.
 - The Linux-binary proof itself: a static test binary built in this repo, run on host Linux
   and inside FerrumOS, outputs diffed.
@@ -44,10 +48,12 @@ Linux, with 20 consecutive boots producing identical output.
 
 ### Known limits of what is proven now
 
-The boot path proven today stops inside the loader: the firmware starts our code and our
-code prints and exits. No kernel exists yet, nothing is loaded from the disk, and no
-Linux binary has run. The `isa-debug-exit` port used to end a test run is QEMU test
-scaffolding, not part of the OS.
+The kernel that runs today does nothing but check the handoff and print what it was told.
+It still runs on the firmware's page tables, has no interrupts, no allocator, no drivers and
+no user mode: no Linux binary has run yet, and the disk the OS will use does not exist. The
+`isa-debug-exit` port used to end a test run is QEMU test scaffolding, not part of the OS.
+The firmware's memory map changes between boots, so the kernel reports memory totals rather
+than region counts; nothing about the boot output is allowed to depend on it.
 
 ## Dependencies
 

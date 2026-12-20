@@ -44,10 +44,17 @@ timeout -k 5 "${BOOT_TIMEOUT:-25}" "$QEMU" \
     "$@" \
     >"$log.qemu" 2>&1
 status=$?
-# 124 means the harness stopped a machine that was still running, which is the normal case
-# for a kernel that halts when it is done.
-if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then
-    printf 'run-qemu.sh: qemu exited with status %s\n' "$status" >&2
-    head -20 "$log.qemu" >&2
-fi
+# The guest ends a run by writing to the debug-exit port: the emulator exits with
+# (code << 1) | 1. Code 0x10 is "finished, all good" and 0x11/0x12 are failures the guest
+# reported itself. Status 124 means the harness had to kill a machine that never finished,
+# which is a failure of the boot, not of the harness. The status is recorded next to the log
+# so the caller can tell these apart.
+printf '%s\n' "$status" >"$log.status"
+case "$status" in
+    0 | 33 | 124) ;;
+    *)
+        printf 'run-qemu.sh: qemu exited with status %s\n' "$status" >&2
+        head -20 "$log.qemu" >&2
+        ;;
+esac
 exit 0
