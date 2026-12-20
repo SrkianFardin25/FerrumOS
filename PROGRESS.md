@@ -24,12 +24,13 @@ Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 ## Next
 
-- arch/x86/boot/ — boot folder, the first target. Computer on, FerrumOS wakes.
+- arch/x86/kernel/ — CPU core folder, next target. Interrupts, IDT, timer.
 
 ## Order of work
 
 | order | folder | what it is |
 |---|---|---|
+| arch/x86/boot/ | 862285c | G1-G5, verify 3x (build, clippy, QEMU boot) |
 | 1 | arch/x86/boot/ | boot, first code that runs |
 | 2 | arch/x86/kernel/ | CPU core, interrupts, IDT, timer |
 | 3 | init/ | start_kernel, joins everything |
@@ -85,6 +86,7 @@ CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 
 - 2026-12-20 branch exact-linux-tree created, all old files deleted (2a05100), fresh start
 - 2026-12-20 rewritten files deleted at user order; only AGENTS.md and PROGRESS.md remain
+- 2026-12-20 arch/x86/boot/ done (862285c), QEMU boot verified 3x
 - 2026-12-20 approach corrected at user order: folder tree only, no file-by-file conversion; folder target, read all files, write our own Rust, boot-verified
 
 ## Folder architecture tree (Linux 7.3.10)
