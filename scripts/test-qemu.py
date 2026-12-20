@@ -111,6 +111,13 @@ EXPECTED = [
     "FerrumOS: wm reopen OK",
     "FerrumOS: wm desktop drawn",
     "unit-019 verified",
+    "FerrumOS: syscall open write read lseek OK",
+    "FerrumOS: syscall dup shared offset append OK",
+    "FerrumOS: syscall stat fstat getdents64 OK",
+    "FerrumOS: syscall uname brk clock identity OK",
+    "FerrumOS: syscall errno semantics OK",
+    "FerrumOS: syscall unlink open file OK",
+    "unit-020 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.

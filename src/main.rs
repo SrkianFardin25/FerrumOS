@@ -445,47 +445,857 @@ fn scheduler_check() -> bool {
     ok
 }
 
-/// System call numbers, Linux-style numbering for the calls FerrumOS has.
+/// System call numbers: the Linux x86_64 numbering, so a program
+/// written against Linux numbers reaches the same call in FerrumOS.
+const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_OPEN: u64 = 2;
+const SYS_CLOSE: u64 = 3;
+const SYS_STAT: u64 = 4;
+const SYS_FSTAT: u64 = 5;
+const SYS_LSEEK: u64 = 8;
+const SYS_BRK: u64 = 12;
+const SYS_SCHED_YIELD: u64 = 24;
+const SYS_DUP: u64 = 32;
+const SYS_DUP2: u64 = 33;
 const SYS_GETPID: u64 = 39;
+const SYS_UNAME: u64 = 63;
+const SYS_GETCWD: u64 = 79;
+const SYS_CHDIR: u64 = 80;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_UNLINK: u64 = 87;
+const SYS_GETUID: u64 = 102;
+const SYS_GETGID: u64 = 104;
+const SYS_GETEUID: u64 = 107;
+const SYS_GETEGID: u64 = 108;
+const SYS_GETPPID: u64 = 110;
+const SYS_GETTID: u64 = 186;
+const SYS_GETDENTS64: u64 = 217;
+const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT: u64 = 60;
+const SYS_EXIT_GROUP: u64 = 231;
 
-/// Kernel side of the system call interface.
-///
-/// A user program may only reach the kernel through this dispatch.
-/// Returns the call result, or -1 for an unknown call.
-fn syscall(number: u64, arg1: u64, arg2: u64) -> i64 {
-    match number {
-        SYS_WRITE => {
-            // arg1 = pointer to bytes, arg2 = length.
-            let bytes = unsafe { core::slice::from_raw_parts(arg1 as *const u8, arg2 as usize) };
-            for &byte in bytes {
-                serial_write_byte(byte);
-            }
-            arg2 as i64
+/// Linux errno values. A failing syscall returns the negated errno,
+/// exactly as the Linux kernel returns it in rax.
+const ENOENT: i64 = 2;
+const EBADF: i64 = 9;
+const EFAULT: i64 = 14;
+const EBUSY: i64 = 16;
+const EEXIST: i64 = 17;
+const ENOTDIR: i64 = 20;
+const EISDIR: i64 = 21;
+const EINVAL: i64 = 22;
+const ENOSPC: i64 = 28;
+const ESPIPE: i64 = 29;
+const ERANGE: i64 = 34;
+const ENAMETOOLONG: i64 = 36;
+const ENOSYS: i64 = 38;
+const ENOTEMPTY: i64 = 39;
+
+/// Open flags (Linux values).
+const O_ACCMODE: u64 = 0o3;
+const O_RDONLY: u64 = 0;
+const O_WRONLY: u64 = 1;
+const O_RDWR: u64 = 2;
+const O_CREAT: u64 = 0o100;
+const O_EXCL: u64 = 0o200;
+const O_TRUNC: u64 = 0o1000;
+const O_APPEND: u64 = 0o2000;
+const O_DIRECTORY: u64 = 0o200000;
+
+const SYS_MAX_FILES: usize = 16;
+const SYS_MAX_FDS: usize = 16;
+const SYS_PATH_MAX: usize = 64;
+const SYS_FILE_MAX: usize = 512;
+const SYS_BRK_MAX: usize = 65_536;
+
+/// One file or directory behind the syscall interface. Files are
+/// addressed by their normalised absolute path.
+#[derive(Clone, Copy)]
+struct SysFile {
+    used: bool,
+    deleted: bool,
+    is_dir: bool,
+    open_count: u32,
+    perm: u32,
+    path: [u8; SYS_PATH_MAX],
+    path_len: usize,
+    data: [u8; SYS_FILE_MAX],
+    len: usize,
+}
+
+impl SysFile {
+    const fn empty() -> Self {
+        SysFile {
+            used: false,
+            deleted: false,
+            is_dir: false,
+            open_count: 0,
+            perm: 0,
+            path: [0; SYS_PATH_MAX],
+            path_len: 0,
+            data: [0; SYS_FILE_MAX],
+            len: 0,
         }
-        SYS_GETPID => 1,
-        SYS_EXIT => arg1 as i64,
-        _ => -1,
     }
+    fn path_is(&self, path: &[u8]) -> bool {
+        self.used && !self.deleted && &self.path[..self.path_len] == path
+    }
+}
+
+/// One open file description. Several descriptors (after dup) share
+/// one description, and therefore share the file offset, as on Linux.
+#[derive(Clone, Copy)]
+struct OpenDesc {
+    used: bool,
+    refs: u32,
+    file: usize,
+    offset: usize,
+    access: u64,
+    append: bool,
+}
+
+impl OpenDesc {
+    const fn empty() -> Self {
+        OpenDesc { used: false, refs: 0, file: 0, offset: 0, access: 0, append: false }
+    }
+}
+
+/// Kernel state behind the syscall ABI: files, descriptors, the
+/// current directory and the program break arena.
+struct SyscallState {
+    files: [SysFile; SYS_MAX_FILES],
+    descs: [OpenDesc; SYS_MAX_FDS],
+    /// Descriptor table: -1 closed, -2 stdin, -3 console output,
+    /// otherwise an index into `descs`.
+    fds: [i32; SYS_MAX_FDS],
+    cwd: [u8; SYS_PATH_MAX],
+    cwd_len: usize,
+    brk_arena: [u8; SYS_BRK_MAX],
+    brk_len: usize,
+}
+
+impl SyscallState {
+    const fn new() -> Self {
+        let mut files = [SysFile::empty(); SYS_MAX_FILES];
+        files[0].used = true;
+        files[0].is_dir = true;
+        files[0].perm = 0o755;
+        files[0].path[0] = b'/';
+        files[0].path_len = 1;
+        let mut cwd = [0u8; SYS_PATH_MAX];
+        cwd[0] = b'/';
+        SyscallState {
+            files,
+            descs: [OpenDesc::empty(); SYS_MAX_FDS],
+            fds: [-2, -3, -3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1],
+            cwd,
+            cwd_len: 1,
+            brk_arena: [0; SYS_BRK_MAX],
+            brk_len: 0,
+        }
+    }
+
+    fn find(&self, path: &[u8]) -> Option<usize> {
+        self.files.iter().position(|file| file.path_is(path))
+    }
+
+    /// The parent directory of `path` must exist and be a directory.
+    fn check_parent(&self, path: &[u8]) -> Result<(), i64> {
+        let mut slash = 0;
+        for (i, &byte) in path.iter().enumerate() {
+            if byte == b'/' {
+                slash = i;
+            }
+        }
+        let parent = if slash == 0 { &path[..1] } else { &path[..slash] };
+        match self.find(parent) {
+            None => Err(-ENOENT),
+            Some(idx) if !self.files[idx].is_dir => Err(-ENOTDIR),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn create(&mut self, path: &[u8], is_dir: bool, perm: u32) -> Result<usize, i64> {
+        self.check_parent(path)?;
+        let slot = self.files.iter().position(|file| !file.used).ok_or(-ENOSPC)?;
+        let file = &mut self.files[slot];
+        *file = SysFile::empty();
+        file.used = true;
+        file.is_dir = is_dir;
+        file.perm = perm & 0o7777;
+        file.path[..path.len()].copy_from_slice(path);
+        file.path_len = path.len();
+        Ok(slot)
+    }
+
+    fn alloc_fd(&mut self, desc: usize) -> Result<i64, i64> {
+        for (fd, slot) in self.fds.iter_mut().enumerate() {
+            if *slot == -1 {
+                *slot = desc as i32;
+                return Ok(fd as i64);
+            }
+        }
+        Err(-ENOSPC)
+    }
+
+    fn desc_of(&self, fd: u64) -> Result<usize, i64> {
+        if fd >= SYS_MAX_FDS as u64 || self.fds[fd as usize] < 0 {
+            return Err(-EBADF);
+        }
+        Ok(self.fds[fd as usize] as usize)
+    }
+
+    fn close_fd(&mut self, fd: u64) -> i64 {
+        if fd >= SYS_MAX_FDS as u64 || self.fds[fd as usize] == -1 {
+            return -EBADF;
+        }
+        let slot = self.fds[fd as usize];
+        self.fds[fd as usize] = -1;
+        if slot >= 0 {
+            let desc = &mut self.descs[slot as usize];
+            desc.refs -= 1;
+            if desc.refs == 0 {
+                desc.used = false;
+                let file_idx = desc.file;
+                let file = &mut self.files[file_idx];
+                file.open_count -= 1;
+                if file.deleted && file.open_count == 0 {
+                    file.used = false;
+                }
+            }
+        }
+        0
+    }
+}
+
+/// The single process's syscall state. FerrumOS runs one user
+/// program at a time until ring 3 processes arrive (unit-022).
+static mut SYSCALL_STATE: SyscallState = SyscallState::new();
+
+/// Copy a NUL-terminated user string into `out`, returning its length.
+fn read_cstr(ptr: u64, out: &mut [u8; 128]) -> Result<usize, i64> {
+    if ptr == 0 {
+        return Err(-EFAULT);
+    }
+    let mut len = 0;
+    loop {
+        // SAFETY: the caller passes a user string pointer; the kernel
+        // reads at most 128 bytes and stops at the NUL terminator.
+        let byte = unsafe { (ptr as *const u8).add(len).read() };
+        if byte == 0 {
+            return Ok(len);
+        }
+        if len >= out.len() {
+            return Err(-ENAMETOOLONG);
+        }
+        out[len] = byte;
+        len += 1;
+    }
+}
+
+/// Resolve a user path against the current directory into a
+/// normalised absolute path in `out`, returning its length.
+/// `.` and `..` components are folded the way Linux folds them.
+fn resolve_path(state: &SyscallState, ptr: u64, out: &mut [u8; SYS_PATH_MAX]) -> Result<usize, i64> {
+    let mut raw = [0u8; 128];
+    let raw_len = read_cstr(ptr, &mut raw)?;
+    if raw_len == 0 {
+        return Err(-ENOENT);
+    }
+    let mut len;
+    if raw[0] == b'/' {
+        out[0] = b'/';
+        len = 1;
+    } else {
+        out[..state.cwd_len].copy_from_slice(&state.cwd[..state.cwd_len]);
+        len = state.cwd_len;
+    }
+    for component in raw[..raw_len].split(|&byte| byte == b'/') {
+        if component.is_empty() || component == b"." {
+            continue;
+        }
+        if component == b".." {
+            if len > 1 {
+                let mut slash = len - 1;
+                while slash > 0 && out[slash] != b'/' {
+                    slash -= 1;
+                }
+                len = if slash == 0 { 1 } else { slash };
+            }
+            continue;
+        }
+        let needed = len + if len > 1 { 1 } else { 0 } + component.len();
+        if needed > SYS_PATH_MAX {
+            return Err(-ENAMETOOLONG);
+        }
+        if len > 1 {
+            out[len] = b'/';
+            len += 1;
+        }
+        out[len..len + component.len()].copy_from_slice(component);
+        len += component.len();
+    }
+    Ok(len)
+}
+
+/// Fill a Linux x86_64 `struct stat` (144 bytes) at `ptr`.
+fn fill_stat(ptr: u64, mode: u32, size: i64, ino: u64) -> i64 {
+    if ptr == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: the caller passes a writable struct stat buffer; the
+    // kernel writes exactly the 144 bytes of the Linux layout.
+    unsafe {
+        let base = ptr as *mut u8;
+        core::ptr::write_bytes(base, 0, 144);
+        (base as *mut u64).write_unaligned(1); // st_dev
+        (base.add(8) as *mut u64).write_unaligned(ino); // st_ino
+        (base.add(16) as *mut u64).write_unaligned(1); // st_nlink
+        (base.add(24) as *mut u32).write_unaligned(mode); // st_mode
+        (base.add(48) as *mut i64).write_unaligned(size); // st_size
+        (base.add(56) as *mut i64).write_unaligned(512); // st_blksize
+        (base.add(64) as *mut i64).write_unaligned((size + 511) / 512); // st_blocks
+    }
+    0
+}
+
+/// Fill a Linux `struct utsname` (six 65-byte fields) at `ptr`.
+fn fill_uname(ptr: u64) -> i64 {
+    if ptr == 0 {
+        return -EFAULT;
+    }
+    let fields: [&[u8]; 6] = [
+        b"FerrumOS",
+        b"ferrum",
+        b"0.1.0",
+        b"#1 FerrumOS",
+        b"x86_64",
+        b"(none)",
+    ];
+    // SAFETY: the caller passes a writable struct utsname buffer;
+    // the kernel writes exactly 6 * 65 bytes.
+    unsafe {
+        let base = ptr as *mut u8;
+        core::ptr::write_bytes(base, 0, 6 * 65);
+        for (i, field) in fields.iter().enumerate() {
+            core::ptr::copy_nonoverlapping(field.as_ptr(), base.add(i * 65), field.len());
+        }
+    }
+    0
+}
+
+/// Kernel side of the system call interface, unit-020 expansion.
+///
+/// Linux x86_64 numbers, six argument registers' worth of arguments,
+/// negated-errno returns, a descriptor table whose dup'd entries
+/// share one open file description, and real file state behind
+/// open/read/write/lseek/stat/getdents64. A user program may only
+/// reach the kernel through this dispatch.
+fn syscall(number: u64, args: [u64; 6]) -> i64 {
+    // SAFETY: single-threaded kernel; interrupt handlers never touch
+    // the syscall state, so this is the only live reference.
+    let state = unsafe { &mut *core::ptr::addr_of_mut!(SYSCALL_STATE) };
+    match number {
+        SYS_READ => {
+            let (fd, buf, count) = (args[0], args[1], args[2] as usize);
+            if fd < SYS_MAX_FDS as u64 && state.fds[fd as usize] == -2 {
+                return 0; // stdin: no input queued, end of file.
+            }
+            let desc_idx = match state.desc_of(fd) {
+                Ok(idx) => idx,
+                Err(err) => return err,
+            };
+            let desc = state.descs[desc_idx];
+            if desc.access == O_WRONLY {
+                return -EBADF;
+            }
+            let file = &state.files[desc.file];
+            if file.is_dir {
+                return -EISDIR;
+            }
+            if count > 0 && buf == 0 {
+                return -EFAULT;
+            }
+            let available = file.len.saturating_sub(desc.offset);
+            let n = core::cmp::min(count, available);
+            // SAFETY: the caller passes a writable buffer of `count`
+            // bytes; the kernel copies at most `count` bytes into it.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    file.data[desc.offset..desc.offset + n].as_ptr(),
+                    buf as *mut u8,
+                    n,
+                );
+            }
+            state.descs[desc_idx].offset += n;
+            n as i64
+        }
+        SYS_WRITE => {
+            let (fd, buf, count) = (args[0], args[1], args[2] as usize);
+            if count > 0 && buf == 0 {
+                return -EFAULT;
+            }
+            if fd < SYS_MAX_FDS as u64 && state.fds[fd as usize] == -3 {
+                // SAFETY: the caller passes a readable buffer of
+                // `count` bytes.
+                let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, count) };
+                for &byte in bytes {
+                    serial_write_byte(byte);
+                }
+                return count as i64;
+            }
+            let desc_idx = match state.desc_of(fd) {
+                Ok(idx) => idx,
+                Err(err) => return err,
+            };
+            let desc = state.descs[desc_idx];
+            if desc.access == O_RDONLY {
+                return -EBADF;
+            }
+            let file = &mut state.files[desc.file];
+            let pos = if desc.append { file.len } else { desc.offset };
+            if pos >= SYS_FILE_MAX {
+                return if count == 0 { 0 } else { -ENOSPC };
+            }
+            let n = core::cmp::min(count, SYS_FILE_MAX - pos);
+            // SAFETY: the caller passes a readable buffer of `count`
+            // bytes; the kernel copies at most `count` bytes from it.
+            let bytes = unsafe { core::slice::from_raw_parts(buf as *const u8, n) };
+            file.data[pos..pos + n].copy_from_slice(bytes);
+            if pos + n > file.len {
+                file.len = pos + n;
+            }
+            state.descs[desc_idx].offset = pos + n;
+            n as i64
+        }
+        SYS_OPEN => {
+            let (path_ptr, flags, mode) = (args[0], args[1], args[2] as u32);
+            let access = flags & O_ACCMODE;
+            if access == O_ACCMODE {
+                return -EINVAL;
+            }
+            let mut path = [0u8; SYS_PATH_MAX];
+            let path_len = match resolve_path(state, path_ptr, &mut path) {
+                Ok(len) => len,
+                Err(err) => return err,
+            };
+            let existing = state.find(&path[..path_len]);
+            let file_idx = match existing {
+                Some(idx) => {
+                    if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                        return -EEXIST;
+                    }
+                    idx
+                }
+                None => {
+                    if flags & O_CREAT == 0 {
+                        // Distinguish a missing parent component the
+                        // way Linux does: ENOENT either way here,
+                        // ENOTDIR when a component is a plain file.
+                        return match state.check_parent(&path[..path_len]) {
+                            Err(err) => err,
+                            Ok(()) => -ENOENT,
+                        };
+                    }
+                    match state.create(&path[..path_len], false, mode) {
+                        Ok(idx) => idx,
+                        Err(err) => return err,
+                    }
+                }
+            };
+            let file = &mut state.files[file_idx];
+            if file.is_dir && access != O_RDONLY {
+                return -EISDIR;
+            }
+            if !file.is_dir && flags & O_DIRECTORY != 0 {
+                return -ENOTDIR;
+            }
+            if flags & O_TRUNC != 0 && !file.is_dir && access != O_RDONLY {
+                file.len = 0;
+            }
+            file.open_count += 1;
+            let desc_idx = match state.descs.iter().position(|desc| !desc.used) {
+                Some(idx) => idx,
+                None => {
+                    state.files[file_idx].open_count -= 1;
+                    return -ENOSPC;
+                }
+            };
+            state.descs[desc_idx] = OpenDesc {
+                used: true,
+                refs: 1,
+                file: file_idx,
+                offset: 0,
+                access,
+                append: flags & O_APPEND != 0,
+            };
+            match state.alloc_fd(desc_idx) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    state.descs[desc_idx].used = false;
+                    state.files[file_idx].open_count -= 1;
+                    err
+                }
+            }
+        }
+        SYS_CLOSE => state.close_fd(args[0]),
+        SYS_STAT => {
+            let mut path = [0u8; SYS_PATH_MAX];
+            let path_len = match resolve_path(state, args[0], &mut path) {
+                Ok(len) => len,
+                Err(err) => return err,
+            };
+            match state.find(&path[..path_len]) {
+                None => -ENOENT,
+                Some(idx) => {
+                    let file = &state.files[idx];
+                    let mode = if file.is_dir { 0o040000 } else { 0o100000 } | file.perm;
+                    fill_stat(args[1], mode, file.len as i64, idx as u64 + 1)
+                }
+            }
+        }
+        SYS_FSTAT => {
+            let fd = args[0];
+            if fd < SYS_MAX_FDS as u64 && state.fds[fd as usize] < -1 {
+                // stdin/stdout/stderr: a character device, as on Linux.
+                return fill_stat(args[1], 0o020620, 0, 0);
+            }
+            match state.desc_of(fd) {
+                Err(err) => err,
+                Ok(desc_idx) => {
+                    let file = &state.files[state.descs[desc_idx].file];
+                    let mode = if file.is_dir { 0o040000 } else { 0o100000 } | file.perm;
+                    fill_stat(args[1], mode, file.len as i64, state.descs[desc_idx].file as u64 + 1)
+                }
+            }
+        }
+        SYS_LSEEK => {
+            let (fd, offset, whence) = (args[0], args[1] as i64, args[2]);
+            if fd < SYS_MAX_FDS as u64 && state.fds[fd as usize] < -1 {
+                return -ESPIPE;
+            }
+            let desc_idx = match state.desc_of(fd) {
+                Ok(idx) => idx,
+                Err(err) => return err,
+            };
+            let desc = state.descs[desc_idx];
+            let base = match whence {
+                0 => 0i64,                                     // SEEK_SET
+                1 => desc.offset as i64,                       // SEEK_CUR
+                2 => state.files[desc.file].len as i64,        // SEEK_END
+                _ => return -EINVAL,
+            };
+            let new_offset = base + offset;
+            if new_offset < 0 {
+                return -EINVAL;
+            }
+            state.descs[desc_idx].offset = new_offset as usize;
+            new_offset
+        }
+        SYS_BRK => {
+            let base = state.brk_arena.as_mut_ptr() as u64;
+            let current = base + state.brk_len as u64;
+            let wanted = args[0];
+            if wanted == 0 {
+                return current as i64;
+            }
+            if wanted < base || wanted > base + SYS_BRK_MAX as u64 {
+                return current as i64; // Linux: failure returns the old break.
+            }
+            let new_len = (wanted - base) as usize;
+            if new_len > state.brk_len {
+                // Newly exposed heap pages read as zero, as on Linux.
+                for byte in &mut state.brk_arena[state.brk_len..new_len] {
+                    *byte = 0;
+                }
+            }
+            state.brk_len = new_len;
+            wanted as i64
+        }
+        SYS_SCHED_YIELD => 0,
+        SYS_DUP => {
+            let fd = args[0];
+            if fd >= SYS_MAX_FDS as u64 || state.fds[fd as usize] == -1 {
+                return -EBADF;
+            }
+            let slot = state.fds[fd as usize];
+            for (new_fd, entry) in state.fds.iter_mut().enumerate() {
+                if *entry == -1 {
+                    *entry = slot;
+                    if slot >= 0 {
+                        state.descs[slot as usize].refs += 1;
+                    }
+                    return new_fd as i64;
+                }
+            }
+            -ENOSPC
+        }
+        SYS_DUP2 => {
+            let (old_fd, new_fd) = (args[0], args[1]);
+            if old_fd >= SYS_MAX_FDS as u64 || state.fds[old_fd as usize] == -1 {
+                return -EBADF;
+            }
+            if new_fd >= SYS_MAX_FDS as u64 {
+                return -EBADF;
+            }
+            if old_fd == new_fd {
+                return new_fd as i64;
+            }
+            if state.fds[new_fd as usize] != -1 {
+                state.close_fd(new_fd);
+            }
+            let slot = state.fds[old_fd as usize];
+            state.fds[new_fd as usize] = slot;
+            if slot >= 0 {
+                state.descs[slot as usize].refs += 1;
+            }
+            new_fd as i64
+        }
+        SYS_GETPID | SYS_GETTID => 1,
+        SYS_GETPPID => 0,
+        SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
+        SYS_UNAME => fill_uname(args[0]),
+        SYS_GETCWD => {
+            let (buf, size) = (args[0], args[1] as usize);
+            if buf == 0 || size == 0 {
+                return -EINVAL;
+            }
+            if size < state.cwd_len + 1 {
+                return -ERANGE;
+            }
+            // SAFETY: the caller passes a writable buffer of `size`
+            // bytes, checked above to hold the path and its NUL.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    state.cwd.as_ptr(),
+                    buf as *mut u8,
+                    state.cwd_len,
+                );
+                (buf as *mut u8).add(state.cwd_len).write(0);
+            }
+            // The raw Linux syscall returns the length including NUL.
+            (state.cwd_len + 1) as i64
+        }
+        SYS_CHDIR => {
+            let mut path = [0u8; SYS_PATH_MAX];
+            let path_len = match resolve_path(state, args[0], &mut path) {
+                Ok(len) => len,
+                Err(err) => return err,
+            };
+            match state.find(&path[..path_len]) {
+                None => -ENOENT,
+                Some(idx) if !state.files[idx].is_dir => -ENOTDIR,
+                Some(_) => {
+                    state.cwd = path;
+                    state.cwd_len = path_len;
+                    0
+                }
+            }
+        }
+        SYS_MKDIR => {
+            let mut path = [0u8; SYS_PATH_MAX];
+            let path_len = match resolve_path(state, args[0], &mut path) {
+                Ok(len) => len,
+                Err(err) => return err,
+            };
+            if state.find(&path[..path_len]).is_some() {
+                return -EEXIST;
+            }
+            match state.create(&path[..path_len], true, args[1] as u32) {
+                Ok(_) => 0,
+                Err(err) => err,
+            }
+        }
+        SYS_RMDIR => {
+            let mut path = [0u8; SYS_PATH_MAX];
+            let path_len = match resolve_path(state, args[0], &mut path) {
+                Ok(len) => len,
+                Err(err) => return err,
+            };
+            let idx = match state.find(&path[..path_len]) {
+                None => return -ENOENT,
+                Some(idx) => idx,
+            };
+            if !state.files[idx].is_dir {
+                return -ENOTDIR;
+            }
+            if path_len == 1 {
+                return -EBUSY;
+            }
+            // Non-empty when another entry lives directly under it.
+            let prefix = &path[..path_len];
+            let non_empty = state.files.iter().any(|file| {
+                file.used
+                    && !file.deleted
+                    && file.path_len > path_len
+                    && &file.path[..path_len] == prefix
+                    && file.path[path_len] == b'/'
+            });
+            if non_empty {
+                return -ENOTEMPTY;
+            }
+            state.files[idx].used = false;
+            0
+        }
+        SYS_UNLINK => {
+            let mut path = [0u8; SYS_PATH_MAX];
+            let path_len = match resolve_path(state, args[0], &mut path) {
+                Ok(len) => len,
+                Err(err) => return err,
+            };
+            let idx = match state.find(&path[..path_len]) {
+                None => return -ENOENT,
+                Some(idx) => idx,
+            };
+            let file = &mut state.files[idx];
+            if file.is_dir {
+                return -EISDIR;
+            }
+            // The name goes now; the content lives until the last
+            // open descriptor closes, as on Linux.
+            file.deleted = true;
+            file.path_len = 0;
+            if file.open_count == 0 {
+                file.used = false;
+            }
+            0
+        }
+        SYS_GETDENTS64 => {
+            let (fd, buf, count) = (args[0], args[1], args[2] as usize);
+            let desc_idx = match state.desc_of(fd) {
+                Ok(idx) => idx,
+                Err(err) => return err,
+            };
+            let desc = state.descs[desc_idx];
+            let dir = state.files[desc.file];
+            if !dir.is_dir {
+                return -ENOTDIR;
+            }
+            if buf == 0 {
+                return -EFAULT;
+            }
+            // Collect ".", ".." and the direct children.
+            #[derive(Clone, Copy)]
+            struct DirEntry {
+                ino: u64,
+                kind: u8,
+                name: [u8; SYS_PATH_MAX],
+                name_len: usize,
+            }
+            let mut entries = [DirEntry { ino: 0, kind: 0, name: [0; SYS_PATH_MAX], name_len: 0 };
+                SYS_MAX_FILES + 2];
+            let mut entry_count = 0;
+            let dir_path = &dir.path[..dir.path_len];
+            for (name, ino) in [(&b"."[..], desc.file as u64 + 1), (&b".." [..], 1)] {
+                entries[entry_count].ino = ino;
+                entries[entry_count].kind = 4; // DT_DIR
+                entries[entry_count].name[..name.len()].copy_from_slice(name);
+                entries[entry_count].name_len = name.len();
+                entry_count += 1;
+            }
+            for (idx, file) in state.files.iter().enumerate() {
+                if !file.used || file.deleted || idx == desc.file {
+                    continue;
+                }
+                let path = &file.path[..file.path_len];
+                let is_child = if dir.path_len == 1 {
+                    path.len() > 1 && !path[1..].contains(&b'/')
+                } else {
+                    path.len() > dir.path_len
+                        && &path[..dir.path_len] == dir_path
+                        && path[dir.path_len] == b'/'
+                        && !path[dir.path_len + 1..].contains(&b'/')
+                };
+                if is_child {
+                    let name_start = if dir.path_len == 1 { 1 } else { dir.path_len + 1 };
+                    let name = &path[name_start..];
+                    entries[entry_count].ino = idx as u64 + 1;
+                    entries[entry_count].kind = if file.is_dir { 4 } else { 8 }; // DT_DIR/DT_REG
+                    entries[entry_count].name[..name.len()].copy_from_slice(name);
+                    entries[entry_count].name_len = name.len();
+                    entry_count += 1;
+                }
+            }
+            // Emit linux_dirent64 records from the saved position.
+            let mut written = 0usize;
+            let mut index = desc.offset;
+            while index < entry_count {
+                let entry = entries[index];
+                let reclen = (19 + entry.name_len + 1 + 7) & !7;
+                if written + reclen > count {
+                    if written == 0 {
+                        return -EINVAL;
+                    }
+                    break;
+                }
+                // SAFETY: the caller passes a writable buffer of
+                // `count` bytes; each record is checked to fit.
+                unsafe {
+                    let record = (buf as *mut u8).add(written);
+                    core::ptr::write_bytes(record, 0, reclen);
+                    (record as *mut u64).write_unaligned(entry.ino);
+                    (record.add(8) as *mut i64).write_unaligned(index as i64 + 1);
+                    (record.add(16) as *mut u16).write_unaligned(reclen as u16);
+                    record.add(18).write(entry.kind);
+                    core::ptr::copy_nonoverlapping(
+                        entry.name.as_ptr(),
+                        record.add(19),
+                        entry.name_len,
+                    );
+                }
+                written += reclen;
+                index += 1;
+            }
+            state.descs[desc_idx].offset = index;
+            written as i64
+        }
+        SYS_CLOCK_GETTIME => {
+            // CLOCK_MONOTONIC (1) and CLOCK_MONOTONIC_RAW (4), from
+            // the 100 Hz PIT tick count (unit-010).
+            if args[0] != 1 && args[0] != 4 {
+                return -EINVAL;
+            }
+            if args[1] == 0 {
+                return -EFAULT;
+            }
+            // SAFETY: the tick counter is written by the timer IRQ
+            // handler; a volatile read sees the current value.
+            let ticks = unsafe { core::ptr::addr_of!(ferrum_timer_ticks).read_volatile() } as i64;
+            // SAFETY: the caller passes a writable struct timespec.
+            unsafe {
+                (args[1] as *mut i64).write_unaligned(ticks / 100);
+                (args[1] as *mut i64).add(1).write_unaligned((ticks % 100) * 10_000_000);
+            }
+            0
+        }
+        SYS_EXIT | SYS_EXIT_GROUP => args[0] as i64,
+        _ => -ENOSYS,
+    }
+}
+
+/// Three-argument convenience wrapper over the six-argument dispatch.
+fn sys(number: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
+    syscall(number, [arg1, arg2, arg3, 0, 0, 0])
 }
 
 /// A user program. It knows nothing about the kernel except syscalls.
 fn user_program() -> i64 {
     let message = b"Hello from user program via syscall\n";
-    let written = syscall(SYS_WRITE, message.as_ptr() as u64, message.len() as u64);
+    let written = sys(SYS_WRITE, 1, message.as_ptr() as u64, message.len() as u64);
     if written != message.len() as i64 {
         return -1;
     }
-    let pid = syscall(SYS_GETPID, 0, 0);
+    let pid = sys(SYS_GETPID, 0, 0, 0);
     if pid != 1 {
         return -1;
     }
-    let unknown = syscall(9999, 0, 0);
-    if unknown != -1 {
+    let unknown = sys(9999, 0, 0, 0);
+    if unknown != -ENOSYS {
         return -1;
     }
-    syscall(SYS_EXIT, 0, 0)
+    sys(SYS_EXIT, 0, 0, 0)
 }
 
 /// Milestone 5: run a user program on the syscall interface.
@@ -501,6 +1311,182 @@ fn syscall_check() -> bool {
     } else {
         false
     }
+}
+
+/// Unit-020 check: the expanded Linux syscall ABI, exercised the
+/// way a Linux program would use it, with exact results and exact
+/// negated-errno failures checked at every step.
+fn syscall_abi_check() -> bool {
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !($cond) {
+                serial_write($msg);
+                return false;
+            }
+        };
+    }
+
+    // Directory and current-directory calls.
+    check!(sys(SYS_MKDIR, c"/work".as_ptr() as u64, 0o755, 0) == 0,
+        "FerrumOS: syscall mkdir failed\n");
+    check!(sys(SYS_MKDIR, c"/work".as_ptr() as u64, 0o755, 0) == -EEXIST,
+        "FerrumOS: syscall mkdir EEXIST mismatch\n");
+    check!(sys(SYS_CHDIR, c"/work".as_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: syscall chdir failed\n");
+    let mut cwd_buf = [0u8; 64];
+    let cwd_len = sys(SYS_GETCWD, cwd_buf.as_mut_ptr() as u64, 64, 0);
+    check!(cwd_len == 6 && &cwd_buf[..5] == b"/work" && cwd_buf[5] == 0,
+        "FerrumOS: syscall getcwd mismatch\n");
+    check!(sys(SYS_OPEN, c"missing.txt".as_ptr() as u64, O_RDONLY, 0) == -ENOENT,
+        "FerrumOS: syscall open ENOENT mismatch\n");
+
+    // Create, write, seek and read back a file by relative path.
+    let fd = sys(SYS_OPEN, c"note.txt".as_ptr() as u64, O_RDWR | O_CREAT, 0o644);
+    check!(fd == 3, "FerrumOS: syscall open fd mismatch\n");
+    let message = b"FerrumOS syscall ABI";
+    check!(sys(SYS_WRITE, fd as u64, message.as_ptr() as u64, message.len() as u64) == 20,
+        "FerrumOS: syscall write mismatch\n");
+    check!(sys(SYS_LSEEK, fd as u64, 0, 0) == 0, "FerrumOS: syscall lseek failed\n");
+    let mut buf = [0u8; 64];
+    check!(sys(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, 64) == 20
+        && &buf[..20] == message,
+        "FerrumOS: syscall read mismatch\n");
+    serial_write("FerrumOS: syscall open write read lseek OK\n");
+
+    // dup shares the open file description and its offset.
+    let dup_fd = sys(SYS_DUP, fd as u64, 0, 0);
+    check!(dup_fd == 4, "FerrumOS: syscall dup fd mismatch\n");
+    check!(sys(SYS_LSEEK, dup_fd as u64, 9, 0) == 9, "FerrumOS: syscall dup lseek failed\n");
+    check!(sys(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, 7) == 7
+        && &buf[..7] == b"syscall",
+        "FerrumOS: syscall dup shared offset mismatch\n");
+    check!(sys(SYS_LSEEK, fd as u64, 0, 1) == 16, "FerrumOS: syscall SEEK_CUR mismatch\n");
+
+    // O_APPEND writes at the end regardless of the offset.
+    let append_fd = sys(SYS_OPEN, c"note.txt".as_ptr() as u64, O_WRONLY | O_APPEND, 0);
+    check!(append_fd == 5, "FerrumOS: syscall append fd mismatch\n");
+    check!(sys(SYS_WRITE, append_fd as u64, b"!".as_ptr() as u64, 1) == 1,
+        "FerrumOS: syscall append write mismatch\n");
+    check!(sys(SYS_CLOSE, append_fd as u64, 0, 0) == 0, "FerrumOS: syscall close failed\n");
+    check!(sys(SYS_LSEEK, fd as u64, 0, 2) == 21, "FerrumOS: syscall SEEK_END mismatch\n");
+    check!(sys(SYS_LSEEK, fd as u64, 0, 0) == 0, "FerrumOS: syscall rewind failed\n");
+    check!(sys(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, 64) == 21
+        && &buf[..21] == b"FerrumOS syscall ABI!",
+        "FerrumOS: syscall append read mismatch\n");
+    serial_write("FerrumOS: syscall dup shared offset append OK\n");
+
+    // fstat and stat report the Linux mode bits and size.
+    let mut stat_buf = [0u8; 144];
+    check!(sys(SYS_FSTAT, fd as u64, stat_buf.as_mut_ptr() as u64, 0) == 0,
+        "FerrumOS: syscall fstat failed\n");
+    let mode = u32::from_le_bytes([stat_buf[24], stat_buf[25], stat_buf[26], stat_buf[27]]);
+    let size = i64::from_le_bytes([
+        stat_buf[48], stat_buf[49], stat_buf[50], stat_buf[51],
+        stat_buf[52], stat_buf[53], stat_buf[54], stat_buf[55],
+    ]);
+    check!(mode == 0o100644 && size == 21, "FerrumOS: syscall fstat fields mismatch\n");
+    check!(sys(SYS_STAT, c"/work".as_ptr() as u64, stat_buf.as_mut_ptr() as u64, 0) == 0,
+        "FerrumOS: syscall stat failed\n");
+    let mode = u32::from_le_bytes([stat_buf[24], stat_buf[25], stat_buf[26], stat_buf[27]]);
+    check!(mode == 0o040755, "FerrumOS: syscall stat dir mode mismatch\n");
+
+    // getdents64 lists ".", ".." and the file, with types.
+    let dir_fd = sys(SYS_OPEN, c".".as_ptr() as u64, O_RDONLY | O_DIRECTORY, 0);
+    check!(dir_fd == 5, "FerrumOS: syscall open dir fd mismatch\n");
+    let mut dents = [0u8; 512];
+    let dents_len = sys(SYS_GETDENTS64, dir_fd as u64, dents.as_mut_ptr() as u64, 512);
+    check!(dents_len > 0, "FerrumOS: syscall getdents64 failed\n");
+    let (mut saw_dot, mut saw_dotdot, mut saw_note) = (false, false, false);
+    let mut pos = 0usize;
+    while pos < dents_len as usize {
+        let reclen = u16::from_le_bytes([dents[pos + 16], dents[pos + 17]]) as usize;
+        check!(reclen >= 20 && pos + reclen <= dents_len as usize,
+            "FerrumOS: syscall getdents64 record mismatch\n");
+        let name = &dents[pos + 19..pos + reclen];
+        let name_len = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
+        match &name[..name_len] {
+            b"." => saw_dot = dents[pos + 18] == 4,
+            b".." => saw_dotdot = dents[pos + 18] == 4,
+            b"note.txt" => saw_note = dents[pos + 18] == 8,
+            _ => {}
+        }
+        pos += reclen;
+    }
+    check!(saw_dot && saw_dotdot && saw_note, "FerrumOS: syscall getdents64 names mismatch\n");
+    check!(sys(SYS_CLOSE, dir_fd as u64, 0, 0) == 0, "FerrumOS: syscall close dir failed\n");
+    serial_write("FerrumOS: syscall stat fstat getdents64 OK\n");
+
+    // uname, identity, brk and the monotonic clock.
+    let mut uts = [0u8; 6 * 65];
+    check!(sys(SYS_UNAME, uts.as_mut_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: syscall uname failed\n");
+    check!(&uts[..8] == b"FerrumOS" && &uts[4 * 65..4 * 65 + 6] == b"x86_64",
+        "FerrumOS: syscall uname fields mismatch\n");
+    check!(sys(SYS_GETPID, 0, 0, 0) == 1 && sys(SYS_GETPPID, 0, 0, 0) == 0
+        && sys(SYS_GETUID, 0, 0, 0) == 0 && sys(SYS_GETTID, 0, 0, 0) == 1,
+        "FerrumOS: syscall identity mismatch\n");
+    let break_start = sys(SYS_BRK, 0, 0, 0);
+    check!(break_start > 0, "FerrumOS: syscall brk query failed\n");
+    check!(sys(SYS_BRK, (break_start + 4096) as u64, 0, 0) == break_start + 4096,
+        "FerrumOS: syscall brk grow failed\n");
+    // SAFETY: the grown break arena is writable kernel memory the
+    // syscall just handed to the program.
+    unsafe {
+        ((break_start + 4000) as *mut u8).write(0x5A);
+        check!(((break_start + 4000) as *const u8).read() == 0x5A,
+            "FerrumOS: syscall brk memory mismatch\n");
+    }
+    check!(sys(SYS_BRK, break_start as u64, 0, 0) == break_start,
+        "FerrumOS: syscall brk shrink failed\n");
+    check!(sys(SYS_BRK, (break_start + 10_000_000) as u64, 0, 0) == break_start,
+        "FerrumOS: syscall brk failure mismatch\n");
+    let mut ts1 = [0i64; 2];
+    let mut ts2 = [0i64; 2];
+    check!(sys(SYS_CLOCK_GETTIME, 1, ts1.as_mut_ptr() as u64, 0) == 0,
+        "FerrumOS: syscall clock_gettime failed\n");
+    check!(sys(SYS_CLOCK_GETTIME, 1, ts2.as_mut_ptr() as u64, 0) == 0,
+        "FerrumOS: syscall clock_gettime again failed\n");
+    check!(ts1[1] >= 0 && ts1[1] < 1_000_000_000
+        && (ts2[0] > ts1[0] || (ts2[0] == ts1[0] && ts2[1] >= ts1[1])),
+        "FerrumOS: syscall clock monotonic mismatch\n");
+    serial_write("FerrumOS: syscall uname brk clock identity OK\n");
+
+    // Exact negated-errno failures, as Linux returns them.
+    check!(sys(SYS_READ, 99, buf.as_mut_ptr() as u64, 1) == -EBADF,
+        "FerrumOS: syscall EBADF mismatch\n");
+    check!(sys(SYS_WRITE, 1, 0, 3) == -EFAULT, "FerrumOS: syscall EFAULT mismatch\n");
+    check!(sys(9999, 0, 0, 0) == -ENOSYS, "FerrumOS: syscall ENOSYS mismatch\n");
+    check!(sys(SYS_LSEEK, 1, 0, 0) == -ESPIPE, "FerrumOS: syscall ESPIPE mismatch\n");
+    check!(sys(SYS_CHDIR, c"note.txt".as_ptr() as u64, 0, 0) == -ENOTDIR,
+        "FerrumOS: syscall ENOTDIR mismatch\n");
+    check!(sys(SYS_UNLINK, c"/work".as_ptr() as u64, 0, 0) == -EISDIR,
+        "FerrumOS: syscall EISDIR mismatch\n");
+    check!(sys(SYS_RMDIR, c"/work".as_ptr() as u64, 0, 0) == -ENOTEMPTY,
+        "FerrumOS: syscall ENOTEMPTY mismatch\n");
+    serial_write("FerrumOS: syscall errno semantics OK\n");
+
+    // Unlink removes the name; the open file stays readable.
+    check!(sys(SYS_UNLINK, c"note.txt".as_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: syscall unlink failed\n");
+    check!(sys(SYS_OPEN, c"note.txt".as_ptr() as u64, O_RDONLY, 0) == -ENOENT,
+        "FerrumOS: syscall unlink ENOENT mismatch\n");
+    check!(sys(SYS_LSEEK, fd as u64, 0, 0) == 0, "FerrumOS: syscall unlink lseek failed\n");
+    check!(sys(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, 8) == 8
+        && &buf[..8] == b"FerrumOS",
+        "FerrumOS: syscall unlink open read mismatch\n");
+    check!(sys(SYS_CLOSE, dup_fd as u64, 0, 0) == 0, "FerrumOS: syscall close dup failed\n");
+    check!(sys(SYS_CLOSE, fd as u64, 0, 0) == 0, "FerrumOS: syscall close fd failed\n");
+    check!(sys(SYS_CLOSE, fd as u64, 0, 0) == -EBADF,
+        "FerrumOS: syscall double close mismatch\n");
+    check!(sys(SYS_CHDIR, c"/".as_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: syscall chdir root failed\n");
+    check!(sys(SYS_RMDIR, c"/work".as_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: syscall rmdir failed\n");
+    check!(sys(SYS_STAT, c"/work".as_ptr() as u64, stat_buf.as_mut_ptr() as u64, 0) == -ENOENT,
+        "FerrumOS: syscall rmdir stat mismatch\n");
+    serial_write("FerrumOS: syscall unlink open file OK\n");
+    serial_write("FerrumOS: unit-020 verified\n");
+    true
 }
 
 /// One file in the FerrumOS ramfs.
@@ -4167,6 +5153,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !window_manager_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !syscall_abi_check() {
         debug_exit(0x11);
         halt_loop()
     }
