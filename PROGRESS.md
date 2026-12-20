@@ -4,7 +4,6 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-013 — paging: FerrumOS builds and loads its own page tables
 - unit-014 — preemptive scheduler: timer IRQ switches tasks
 - unit-015 — disk driver (virtio-blk): read and write disk sectors
 - unit-016 — disk filesystem: files persist on disk across reboot
@@ -31,6 +30,7 @@ STATUS: IN PROGRESS
 | unit-010 PIT timer IRQ driver | eb68d02 | G1-G5 |
 | unit-011 PS/2 keyboard IRQ driver | 0d7320f | G1-G5 |
 | unit-012 heap allocator | 1ca1533 | G1-G5 |
+| unit-013 paging | 0a85a6a | G1-G5 |
 
 ## Parked
 
@@ -49,3 +49,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-010 done, G1-G5 pass, commit eb68d02
 - 2026-12-20 unit-011 done, G1-G5 pass, commit 0d7320f
 - 2026-12-20 unit-012 done, G1-G5 pass, commit 1ca1533
+- 2026-12-20 unit-013 done, G1-G5 pass, commit 0a85a6a
