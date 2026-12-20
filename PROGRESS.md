@@ -4,7 +4,7 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-034 — pidfd (pidfd_open, pidfd_send_signal, process exit readiness, poll/epoll readiness)
+- unit-035 — process groups and sessions (setpgid, getpgid, setsid, getsid, group signal and wait semantics)
 
 ## Done
 
@@ -44,6 +44,7 @@ STATUS: IN PROGRESS
 | unit-031 signalfd (signalfd/signalfd4, signal mask, signalfd_siginfo read, poll/epoll readiness) | b4998aa | G1-G5 |
 | unit-032 inotify (inotify_init/init1, inotify_add_watch, inotify_rm_watch, filesystem events, poll/epoll readiness) | 1d61a2b | G1-G5 |
 | unit-033 memfd_create (memfd_create, ftruncate, sealing fcntl, anonymous file read/write, poll/epoll readiness) | a007250 | G1-G5 |
+| unit-034 pidfd (pidfd_open, pidfd_send_signal, pidfd_getfd, waitid, process exit readiness, poll/epoll readiness) | 7e60f47 | G1-G5 |
 
 ## Parked
 
@@ -83,3 +84,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-031 done, G1-G5 pass, commit b4998aa
 - 2026-12-20 unit-032 done, G1-G5 pass, commit 1d61a2b
 - 2026-12-20 unit-033 done, G1-G5 pass, commit a007250
+- 2026-12-20 unit-034 done, G1-G5 pass, commit 7e60f47
