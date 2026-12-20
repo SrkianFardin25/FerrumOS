@@ -2,6 +2,7 @@
 name = "ferrumos-boot"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "FerrumOS UEFI loader: firmware entry, memory map, kernel handoff"
 
 [[bin]]

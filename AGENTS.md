@@ -17,7 +17,10 @@ the repo.
 - The branch `exact-linux-tree` belongs to another agent working in this same repository. Never
   read it, never copy a line from it, never use it as a reference, never push to it, never force it,
   never delete it.
-- `main` is the only branch this project is built on. No new branches unless the owner asks.
+- `main` is protected (ruleset "main protection", id 30054143): no direct pushes, no force
+  pushes, no deletions, and a pull request whose `verify` check is green is the only way in.
+  The earlier rule "work only on main, no new branches" is replaced by this: protection makes
+  it impossible, so every change lands through a branch and a pull request.
 
 ## 3. Reference material is read-only and lives outside the repo
 
@@ -35,6 +38,12 @@ documented field order and say in the commit message which document fixes it. An
 resembles the reference more than it resembles our own design is a bug.
 
 Never place the reference tree, or a copy of any part of it, inside this clone.
+
+## 3b. License
+
+MIT, copyright Shaikh Fardin, in `LICENSE`. Everything in this repository is under it, and a
+dependency whose license is not compatible with MIT (GPL, AGPL, SSPL, or no license at all)
+cannot be added.
 
 ## 4. Dependencies
 
@@ -111,6 +120,19 @@ right and the sandbox is wrong.**
    part of the gate for both the loader and the kernel, run by CI and by `./x clippy`. Fix
    what they report; do not silence it with an `allow` unless the alternative is worse, and
    then say why in the code.
+
+## 11b. How a change lands
+
+1. Branch off `main`, named for the work.
+2. Commit there, small commits, the same rules as everywhere else.
+3. Push the branch and open a pull request.
+4. Wait for the `verify` check on that pull request to go green. Red: fix it on the branch,
+   do not merge and do not work around it.
+5. Merge with a merge commit. `main` is then green by construction, because nothing red can
+   reach it.
+
+Nobody pushes to `main` directly, including the agent that wrote this file. The admin bypass
+on the ruleset exists for the repository owner alone, not as a shortcut for the work.
 
 ## 12. The task runner
 
