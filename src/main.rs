@@ -891,19 +891,93 @@ extern "C" {
 core::arch::global_asm!(
     ".global ferrum_timer_handler",
     "ferrum_timer_handler:",
+    // Save every general-purpose register. The stack layout this
+    // creates (r15 lowest, rax just below the interrupt frame) is
+    // the layout unit-014 fabricates for a task's first switch-in.
     "push rax",
+    "push rcx",
+    "push rdx",
+    "push rbx",
+    "push rbp",
+    "push rsi",
+    "push rdi",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
     "inc dword ptr [rip + ferrum_timer_ticks]",
     "mov al, 0x20",
     "out 0x20, al",
+    // Preemption (unit-014) only when enabled; otherwise this is the
+    // plain unit-010 tick handler and returns to the same context.
+    "cmp byte ptr [rip + ferrum_preempt_enabled], 0",
+    "je ferrum_timer_done",
+    "mov rax, qword ptr [rip + ferrum_current_task]",
+    "lea rcx, [rip + ferrum_task_rsp]",
+    "mov qword ptr [rcx + rax*8], rsp",
+    "inc rax",
+    "cmp rax, 3",
+    "jb ferrum_timer_next_ok",
+    "xor eax, eax",
+    "ferrum_timer_next_ok:",
+    "mov qword ptr [rip + ferrum_current_task], rax",
+    "mov rsp, qword ptr [rcx + rax*8]",
+    "inc dword ptr [rip + ferrum_switch_count]",
+    // Record the switch order so the check can verify round-robin.
+    "mov edx, dword ptr [rip + ferrum_switch_trace_len]",
+    "cmp edx, 64",
+    "jae ferrum_timer_done",
+    "lea rcx, [rip + ferrum_switch_trace]",
+    "mov byte ptr [rcx + rdx], al",
+    "inc edx",
+    "mov dword ptr [rip + ferrum_switch_trace_len], edx",
+    "ferrum_timer_done:",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdi",
+    "pop rsi",
+    "pop rbp",
+    "pop rbx",
+    "pop rdx",
+    "pop rcx",
     "pop rax",
     "iretq",
     ".global ferrum_timer_ticks",
     "ferrum_timer_ticks: .long 0",
+    ".global ferrum_preempt_enabled",
+    "ferrum_preempt_enabled: .byte 0",
+    ".balign 8",
+    ".global ferrum_current_task",
+    "ferrum_current_task: .quad 0",
+    ".global ferrum_task_rsp",
+    "ferrum_task_rsp: .quad 0, 0, 0",
+    ".global ferrum_switch_count",
+    "ferrum_switch_count: .long 0",
+    ".global ferrum_switch_trace_len",
+    "ferrum_switch_trace_len: .long 0",
+    ".global ferrum_switch_trace",
+    "ferrum_switch_trace: .fill 64, 1, 0",
 );
 
 extern "C" {
     fn ferrum_timer_handler();
     static ferrum_timer_ticks: u32;
+    static ferrum_preempt_enabled: u8;
+    static ferrum_current_task: u64;
+    static ferrum_task_rsp: [u64; 3];
+    static ferrum_switch_count: u32;
+    static ferrum_switch_trace_len: u32;
+    static ferrum_switch_trace: [u8; 64];
 }
 
 /// Unit-010: PIT timer IRQ driver.
@@ -1554,6 +1628,223 @@ fn paging_check() -> bool {
     }
 }
 
+/// Unit-014: preemptive scheduler — the timer IRQ switches tasks.
+///
+/// Three contexts share the CPU: the kernel main task (0) and two
+/// worker tasks (1, 2), each worker on its own 16 KiB stack. The
+/// workers never yield, sleep, or call the scheduler; they only
+/// increment a counter. The 100 Hz PIT interrupt handler saves all
+/// general-purpose registers, stores the stack pointer, and resumes
+/// the next context in round-robin order — the same contract as the
+/// Linux timer-tick preemption: a task that never yields is still
+/// switched out, every runnable task progresses, and registers (the
+/// workers' local counters live in them) survive the switch. The
+/// tasks use integer code only, so there is no FPU/SSE state to save.
+#[repr(align(16))]
+struct PreemptStack([u8; 16_384]);
+
+static mut PREEMPT_STACK_A: PreemptStack = PreemptStack([0; 16_384]);
+static mut PREEMPT_STACK_B: PreemptStack = PreemptStack([0; 16_384]);
+static mut PREEMPT_A_COUNT: u64 = 0;
+static mut PREEMPT_B_COUNT: u64 = 0;
+static mut PREEMPT_ERROR: u8 = 0;
+
+/// Worker task A: count up from 0, never yielding.
+extern "C" fn preempt_task_a() -> ! {
+    let mut local: u64 = 0;
+    loop {
+        local += 1;
+        // SAFETY: single writer (this task); the main task only reads.
+        // The read-back check catches a context switch that corrupts
+        // the register holding `local`.
+        unsafe {
+            core::ptr::addr_of_mut!(PREEMPT_A_COUNT).write_volatile(local);
+            if core::ptr::addr_of!(PREEMPT_A_COUNT).read_volatile() != local {
+                core::ptr::addr_of_mut!(PREEMPT_ERROR).write_volatile(1);
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Worker task B: count up from 1,000,000, never yielding. The offset
+/// makes the two counters distinguishable in the verification.
+extern "C" fn preempt_task_b() -> ! {
+    let mut local: u64 = 1_000_000;
+    loop {
+        local += 1;
+        // SAFETY: single writer (this task); the main task only reads.
+        unsafe {
+            core::ptr::addr_of_mut!(PREEMPT_B_COUNT).write_volatile(local);
+            if core::ptr::addr_of!(PREEMPT_B_COUNT).read_volatile() != local {
+                core::ptr::addr_of_mut!(PREEMPT_ERROR).write_volatile(1);
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Fabricate a worker's first stack frame: fifteen zeroed saved
+/// registers below a CPU interrupt frame (RIP, CS, RFLAGS, RSP, SS)
+/// that `iretq` will load on the first switch-in. RFLAGS has IF set
+/// so the worker runs with interrupts on and can be preempted. The
+/// entry RSP is stack-top minus 8, the alignment a called function
+/// expects. Returns the stack pointer the handler should resume.
+///
+/// # Safety
+/// `stack` must name a dedicated 16 KiB stack nothing else uses, and
+/// `entry` must be a never-returning task entry point.
+unsafe fn preempt_initial_rsp(stack: *mut u8, entry: u64, cs: u16, ss: u16) -> u64 {
+    let top = stack as u64 + 16_384;
+    let frame = (top - 168) as *mut u64;
+    for i in 0..15 {
+        frame.add(i).write_volatile(0);
+    }
+    frame.add(15).write_volatile(entry);
+    frame.add(16).write_volatile(cs as u64);
+    frame.add(17).write_volatile(0x202); // RFLAGS: reserved bit + IF.
+    frame.add(18).write_volatile(top - 8);
+    frame.add(19).write_volatile(ss as u64);
+    frame as u64
+}
+
+/// Unit-014 check: enable preemption, wait for at least twelve timer
+/// switches with both workers progressing, verify the exact
+/// round-robin switch order, then stop preemption and verify the
+/// workers stay stopped while timer ticks keep arriving.
+fn preemptive_scheduler_check() -> bool {
+    // SAFETY: interrupts are off on entry. Both worker stacks and
+    // entry points are FerrumOS statics; the IDT timer gate already
+    // points at the handler, which only switches while the enable
+    // flag set below is non-zero. Serial output happens only while
+    // preemption is disabled, so it cannot interleave with a worker.
+    unsafe {
+        let cs: u16;
+        let ss: u16;
+        asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+        asm!("mov {0:x}, ss", out(reg) ss, options(nomem, nostack, preserves_flags));
+        IDT[32].set(ferrum_timer_handler as *const () as usize as u64, cs);
+
+        let rsp_a = preempt_initial_rsp(
+            core::ptr::addr_of_mut!(PREEMPT_STACK_A.0) as *mut u8,
+            preempt_task_a as *const () as usize as u64,
+            cs,
+            ss,
+        );
+        let rsp_b = preempt_initial_rsp(
+            core::ptr::addr_of_mut!(PREEMPT_STACK_B.0) as *mut u8,
+            preempt_task_b as *const () as usize as u64,
+            cs,
+            ss,
+        );
+        let task_rsp = core::ptr::addr_of!(ferrum_task_rsp) as *mut u64;
+        task_rsp.write_volatile(0); // Main task: saved on first switch.
+        task_rsp.add(1).write_volatile(rsp_a);
+        task_rsp.add(2).write_volatile(rsp_b);
+        (core::ptr::addr_of!(ferrum_current_task) as *mut u64).write_volatile(0);
+        (core::ptr::addr_of!(ferrum_switch_count) as *mut u32).write_volatile(0);
+        (core::ptr::addr_of!(ferrum_switch_trace_len) as *mut u32).write_volatile(0);
+        core::ptr::addr_of_mut!(PREEMPT_A_COUNT).write_volatile(0);
+        core::ptr::addr_of_mut!(PREEMPT_B_COUNT).write_volatile(1_000_000);
+        core::ptr::addr_of_mut!(PREEMPT_ERROR).write_volatile(0);
+        // IRQ0 (timer) and IRQ1 (keyboard) unmasked, as unit-011 left it.
+        outb(0x21, 0xFC);
+
+        serial_write("FerrumOS: preemptive scheduler starting\n");
+        let start_ticks = core::ptr::addr_of!(ferrum_timer_ticks).read_volatile();
+        (core::ptr::addr_of!(ferrum_preempt_enabled) as *mut u8).write_volatile(1);
+        asm!("sti", options(nomem, nostack));
+
+        // Main task: sleep until woken by the timer; each wakeup the
+        // round-robin may have run both workers since the last check.
+        let mut timed_out = false;
+        loop {
+            let switches = core::ptr::addr_of!(ferrum_switch_count).read_volatile();
+            let a = core::ptr::addr_of!(PREEMPT_A_COUNT).read_volatile();
+            let b = core::ptr::addr_of!(PREEMPT_B_COUNT).read_volatile();
+            if switches >= 12 && a > 1_000 && b > 1_001_000 {
+                break;
+            }
+            let ticks = core::ptr::addr_of!(ferrum_timer_ticks).read_volatile();
+            if ticks.wrapping_sub(start_ticks) > 300 {
+                timed_out = true;
+                break;
+            }
+            asm!("hlt", options(nomem, nostack));
+        }
+
+        asm!("cli", options(nomem, nostack));
+        (core::ptr::addr_of!(ferrum_preempt_enabled) as *mut u8).write_volatile(0);
+        (core::ptr::addr_of!(ferrum_current_task) as *mut u64).write_volatile(0);
+
+        let switches = core::ptr::addr_of!(ferrum_switch_count).read_volatile();
+        let a = core::ptr::addr_of!(PREEMPT_A_COUNT).read_volatile();
+        let b = core::ptr::addr_of!(PREEMPT_B_COUNT).read_volatile();
+        let error = core::ptr::addr_of!(PREEMPT_ERROR).read_volatile();
+        let trace_len = core::ptr::addr_of!(ferrum_switch_trace_len).read_volatile();
+        let trace = core::ptr::addr_of!(ferrum_switch_trace) as *const u8;
+
+        serial_write("FerrumOS: preemptive task A count ");
+        serial_write_u64(a);
+        serial_write(", task B count ");
+        serial_write_u64(b);
+        serial_write(", switches ");
+        serial_write_u64(switches as u64);
+        serial_write("\n");
+
+        if timed_out || error != 0 || switches < 12 {
+            serial_write("FerrumOS: preemptive scheduler switch check failed\n");
+            return false;
+        }
+        serial_write("FerrumOS: preemptive scheduler switches OK\n");
+
+        // Differential: switches must follow exact round-robin order
+        // main(0) -> A(1) -> B(2) -> main(0) -> ..., recorded by the
+        // handler itself, not inferred from the counters.
+        let mut order_ok = trace_len >= 12;
+        for i in 0..12u32 {
+            let expected = ((i + 1) % 3) as u8;
+            if trace.add(i as usize).read_volatile() != expected {
+                order_ok = false;
+            }
+        }
+        if !order_ok {
+            serial_write("FerrumOS: preemptive round-robin order failed\n");
+            return false;
+        }
+        serial_write("FerrumOS: preemptive round-robin order OK\n");
+
+        if a <= 1_000 || b <= 1_001_000 {
+            serial_write("FerrumOS: preemptive tasks did not both progress\n");
+            return false;
+        }
+        serial_write("FerrumOS: preemptive tasks both progressed OK\n");
+
+        // Clean stop: with preemption disabled the timer must keep
+        // ticking but neither worker may run again.
+        let stop_ticks = core::ptr::addr_of!(ferrum_timer_ticks).read_volatile();
+        asm!("sti", options(nomem, nostack));
+        loop {
+            let ticks = core::ptr::addr_of!(ferrum_timer_ticks).read_volatile();
+            if ticks.wrapping_sub(stop_ticks) >= 20 {
+                break;
+            }
+            asm!("hlt", options(nomem, nostack));
+        }
+        asm!("cli", options(nomem, nostack));
+        let a_after = core::ptr::addr_of!(PREEMPT_A_COUNT).read_volatile();
+        let b_after = core::ptr::addr_of!(PREEMPT_B_COUNT).read_volatile();
+        let switches_after = core::ptr::addr_of!(ferrum_switch_count).read_volatile();
+        if a_after != a || b_after != b || switches_after != switches {
+            serial_write("FerrumOS: preemptive scheduler did not stop cleanly\n");
+            return false;
+        }
+        serial_write("FerrumOS: preemptive scheduler stopped cleanly OK\n");
+        serial_write("FerrumOS: unit-014 verified\n");
+        true
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -1652,6 +1943,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !paging_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !preemptive_scheduler_check() {
         debug_exit(0x11);
         halt_loop()
     }

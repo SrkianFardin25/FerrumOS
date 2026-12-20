@@ -68,6 +68,11 @@ EXPECTED = [
     "FerrumOS: paging alias mapping OK",
     "FerrumOS: paging page fault CR2 OK",
     "unit-013 verified",
+    "FerrumOS: preemptive scheduler switches OK",
+    "FerrumOS: preemptive round-robin order OK",
+    "FerrumOS: preemptive tasks both progressed OK",
+    "FerrumOS: preemptive scheduler stopped cleanly OK",
+    "unit-014 verified",
 ]
 
 
