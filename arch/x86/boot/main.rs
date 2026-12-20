@@ -7,6 +7,8 @@
 #![no_main]
 
 mod compressed;
+#[path = "../../../init/mod.rs"]
+mod init;
 #[path = "../kernel/mod.rs"]
 mod kernel;
 mod startup;
@@ -34,7 +36,7 @@ pub extern "efiapi" fn efi_main(_image: usize, system_table: usize) -> usize {
     serial_write("\r\n");
     serial_write(startup::stage());
     serial_write("\r\n");
-    if kernel::init(serial_write, system_table) {
+    if init::start_kernel(serial_write, system_table) {
         serial_write("FerrumOS boot OK\r\n");
         debug_exit(true);
     } else {
