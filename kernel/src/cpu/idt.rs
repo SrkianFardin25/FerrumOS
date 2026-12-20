@@ -128,11 +128,6 @@ isr2:
 
     .global isr3
 isr3:
-        mov dx, 0x3f8
-        mov al, 0x31
-        out dx, al
-        mov al, 0x32
-        out dx, al
         push 0
         push 3
         jmp isr_common
