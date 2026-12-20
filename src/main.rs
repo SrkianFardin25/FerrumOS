@@ -885,6 +885,86 @@ extern "C" {
     static ferrum_breakpoint_flag: u8;
 }
 
+core::arch::global_asm!(
+    ".global ferrum_timer_handler",
+    "ferrum_timer_handler:",
+    "push rax",
+    "inc dword ptr [rip + ferrum_timer_ticks]",
+    "mov al, 0x20",
+    "out 0x20, al",
+    "pop rax",
+    "iretq",
+    ".global ferrum_timer_ticks",
+    "ferrum_timer_ticks: .long 0",
+);
+
+extern "C" {
+    fn ferrum_timer_handler();
+    static ferrum_timer_ticks: u32;
+}
+
+/// Unit-010: PIT timer IRQ driver.
+///
+/// Remaps the PIC so IRQ0 lands on vector 32, programs the PIT for
+/// 100 Hz, and counts hardware timer interrupts in FerrumOS's own
+/// handler. Reference behaviour: 100 Hz PIT gives about 100 ticks
+/// per second, like the Linux timer interrupt.
+fn pit_timer_check() -> bool {
+    unsafe {
+        // SAFETY: port I/O to PIC/PIT and IDT update are the unit under
+        // test; interrupts stay off until the handler is installed.
+        let cs: u16;
+        asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+        IDT[32].set(ferrum_timer_handler as *const () as usize as u64, cs);
+
+        // Remap PIC: master vectors 0x20.., slave 0x28...
+        outb(0x20, 0x11);
+        outb(0xA0, 0x11);
+        outb(0x21, 0x20);
+        outb(0xA1, 0x28);
+        outb(0x21, 0x04);
+        outb(0xA1, 0x02);
+        outb(0x21, 0x01);
+        outb(0xA1, 0x01);
+        // Unmask IRQ0 only.
+        outb(0x21, 0xFE);
+        outb(0xA1, 0xFF);
+
+        // PIT channel 0, square wave, divisor for 100 Hz.
+        let divisor: u16 = 11931;
+        outb(0x43, 0x36);
+        outb(0x40, (divisor & 0xFF) as u8);
+        outb(0x40, (divisor >> 8) as u8);
+
+        asm!("sti", options(nomem, nostack));
+        let mut spins: u64 = 0;
+        loop {
+            let ticks = core::ptr::addr_of!(ferrum_timer_ticks).read_volatile();
+            if ticks >= 50 {
+                break;
+            }
+            asm!("hlt", options(nomem, nostack));
+            spins += 1;
+            if spins > 1_000_000 {
+                asm!("cli", options(nomem, nostack));
+                serial_write("FerrumOS: PIT timer IRQ timeout\n");
+                return false;
+            }
+        }
+        asm!("cli", options(nomem, nostack));
+        let ticks = core::ptr::addr_of!(ferrum_timer_ticks).read_volatile();
+        serial_write("FerrumOS: PIT timer IRQ ticks ");
+        serial_write_u64(ticks as u64);
+        serial_write("\n");
+        if ticks >= 50 {
+            serial_write("FerrumOS: unit-010 verified\n");
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Unit-009: leave UEFI boot services and handle an interrupt ourselves.
 ///
 /// After ExitBootServices no firmware service may be called. FerrumOS
@@ -1057,6 +1137,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !exit_boot_services_check(image_handle, system_table) {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !pit_timer_check() {
         debug_exit(0x11);
         halt_loop()
     }
