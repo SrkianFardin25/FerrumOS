@@ -4,7 +4,6 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-018 — TCP stack: connection, data, close
 - unit-019 — window manager + apps: movable windows, first apps
 - unit-020 — Linux syscall ABI expansion: more Linux-numbered syscalls
 - unit-021 — coreutils in Rust: ls, cat, echo, cp, rm
@@ -32,6 +31,7 @@ STATUS: IN PROGRESS
 | unit-015 disk driver (virtio-blk) | f364c1e | G1-G5 |
 | unit-016 disk filesystem | baecc20 | G1-G5 |
 | unit-017 NIC driver (virtio-net) | 57f80bc | G1-G5 |
+| unit-018 TCP stack | 1cffdec | G1-G5 |
 
 ## Parked
 
@@ -55,3 +55,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-015 done, G1-G5 pass, commit f364c1e
 - 2026-12-20 unit-016 done, G1-G5 pass, commit baecc20
 - 2026-12-20 unit-017 done, G1-G5 pass, commit 57f80bc
+- 2026-12-20 unit-018 done, G1-G5 pass, commit 1cffdec
