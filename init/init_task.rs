@@ -3,7 +3,7 @@
 //! Ours is the idle/swapper task for CPU 0; kernel/ will grow it into
 //! a real schedulable task.
 
-use crate::kernel::{write_u64, Writer};
+use crate::arch_kernel::{write_u64, Writer};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -16,7 +16,7 @@ pub mod init_task;
 pub mod initramfs;
 pub mod version;
 
-use crate::kernel::{idt, irq, write_u64, Writer};
+use crate::arch_kernel::{idt, irq, write_u64, Writer};
 use core::sync::atomic::Ordering;
 
 /// One ordered initcall, like Linux's initcall levels: a name and the
@@ -69,7 +69,7 @@ pub fn start_kernel(write: Writer, system_table: usize) -> bool {
     version::print_banner(write);
 
     // Architecture bring-up first, as in Linux (arch/x86/kernel/).
-    if !crate::kernel::init(write, system_table) {
+    if !crate::arch_kernel::init(write, system_table) {
         write("init/ FAIL: arch bring-up failed\r\n");
         return false;
     }
@@ -91,6 +91,12 @@ pub fn start_kernel(write: Writer, system_table: usize) -> bool {
             write("init/ FAIL\r\n");
             return false;
         }
+    }
+
+    // Core kernel: scheduler, tasks, signals, locking, timers.
+    if !crate::kernel::init(write) {
+        write("init/ FAIL: kernel/ bring-up failed\r\n");
+        return false;
     }
 
     // Parked until fs/, mm/ and usr/ exist. Reported, not faked.

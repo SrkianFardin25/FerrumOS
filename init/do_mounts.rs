@@ -3,7 +3,7 @@
 //! to mount. This reports that instead of pretending a root exists.
 //! Unblocks when fs/ and mm/ land (PROGRESS.md Parked table).
 
-use crate::kernel::Writer;
+use crate::arch_kernel::Writer;
 
 pub fn prepare_namespace(write: Writer) {
     write("do_mounts: parked, no fs/ or mm/ yet, no root to mount\r\n");

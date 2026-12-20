@@ -10,6 +10,8 @@ mod compressed;
 #[path = "../../../init/mod.rs"]
 mod init;
 #[path = "../kernel/mod.rs"]
+mod arch_kernel;
+#[path = "../../../kernel/mod.rs"]
 mod kernel;
 mod startup;
 

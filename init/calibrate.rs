@@ -4,7 +4,7 @@
 //! (the PIT runs at 100 Hz from arch/x86/kernel/), which gives cycles
 //! per second directly.
 
-use crate::kernel::{idt, irq, time, write_u64, Writer};
+use crate::arch_kernel::{idt, irq, time, write_u64, Writer};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static CYCLES_PER_SECOND: AtomicU64 = AtomicU64::new(0);
