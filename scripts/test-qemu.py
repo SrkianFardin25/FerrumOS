@@ -142,6 +142,12 @@ EXPECTED = [
     "FerrumOS: wait WNOHANG ECHILD rusage OK",
     "FerrumOS: process table clean OK",
     "unit-023 verified",
+    "FerrumOS: signal handler mask ignore OK",
+    "FerrumOS: signal pause SIGCHLD OK",
+    "FerrumOS: signal EINTR stop continue terminate OK",
+    "FerrumOS: signal execve reset preserve OK",
+    "FerrumOS: signal SIGSEGV SIGKILL group OK",
+    "unit-024 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.

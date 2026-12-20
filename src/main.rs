@@ -455,6 +455,10 @@ const SYS_STAT: u64 = 4;
 const SYS_FSTAT: u64 = 5;
 const SYS_LSEEK: u64 = 8;
 const SYS_BRK: u64 = 12;
+const SYS_RT_SIGACTION: u64 = 13;
+const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_RT_SIGRETURN: u64 = 15;
+const SYS_PAUSE: u64 = 34;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
@@ -462,6 +466,7 @@ const SYS_GETPID: u64 = 39;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
 const SYS_WAIT4: u64 = 61;
+const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
@@ -469,6 +474,8 @@ const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
 const SYS_UNLINK: u64 = 87;
 const SYS_GETUID: u64 = 102;
+const SYS_TKILL: u64 = 200;
+const SYS_TGKILL: u64 = 234;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
@@ -482,6 +489,8 @@ const SYS_EXIT_GROUP: u64 = 231;
 /// Linux errno values. A failing syscall returns the negated errno,
 /// exactly as the Linux kernel returns it in rax.
 const ENOENT: i64 = 2;
+const ESRCH: i64 = 3;
+const EINTR: i64 = 4;
 const ENOEXEC: i64 = 8;
 const ECHILD: i64 = 10;
 const EAGAIN: i64 = 11;
@@ -3492,6 +3501,32 @@ core::arch::global_asm!(
     // below is only for the kernel's own deliberate probe.
     "cmp byte ptr [rip + ferrum_user_active], 0",
     "je ferrum_pf_kernel",
+    // Unit-024: save the full interrupted user context so a
+    // SIGSEGV handler can be delivered on it. Stack here:
+    // [rsp] saved rax, +8 error code, +16 RIP, +24 CS,
+    // +32 RFLAGS, +40 user RSP, +48 SS.
+    "mov rax, qword ptr [rsp + 16]",
+    "mov qword ptr [rip + ferrum_saved_context + 0], rax",
+    "mov qword ptr [rip + ferrum_saved_context + 40], rax",
+    "mov rax, qword ptr [rsp + 40]",
+    "mov qword ptr [rip + ferrum_saved_context + 8], rax",
+    "mov rax, qword ptr [rsp + 32]",
+    "mov qword ptr [rip + ferrum_saved_context + 16], rax",
+    "mov qword ptr [rip + ferrum_saved_context + 104], rax",
+    "mov rax, qword ptr [rsp]",
+    "mov qword ptr [rip + ferrum_saved_context + 24], rax",
+    "mov qword ptr [rip + ferrum_saved_context + 32], rbx",
+    "mov qword ptr [rip + ferrum_saved_context + 48], rdx",
+    "mov qword ptr [rip + ferrum_saved_context + 56], rsi",
+    "mov qword ptr [rip + ferrum_saved_context + 64], rdi",
+    "mov qword ptr [rip + ferrum_saved_context + 72], rbp",
+    "mov qword ptr [rip + ferrum_saved_context + 80], r8",
+    "mov qword ptr [rip + ferrum_saved_context + 88], r9",
+    "mov qword ptr [rip + ferrum_saved_context + 96], r10",
+    "mov qword ptr [rip + ferrum_saved_context + 112], r12",
+    "mov qword ptr [rip + ferrum_saved_context + 120], r13",
+    "mov qword ptr [rip + ferrum_saved_context + 128], r14",
+    "mov qword ptr [rip + ferrum_saved_context + 136], r15",
     "mov rax, qword ptr [rsp + 8]",
     "mov qword ptr [rip + ferrum_user_fault_error], rax",
     "mov qword ptr [rip + ferrum_user_result_kind], 2",
@@ -6137,6 +6172,27 @@ core::arch::global_asm!(
     "je ferrum_syscall_process",
     "cmp rax, 61",
     "je ferrum_syscall_process",
+    // Unit-024 signal calls likewise run in process context:
+    // kill must wake and mark other processes, sigreturn must
+    // restore the interrupted context, and delivery happens on
+    // the way back to user mode.
+    "cmp rax, 13",
+    "je ferrum_syscall_process",
+    "cmp rax, 14",
+    "je ferrum_syscall_process",
+    "cmp rax, 15",
+    "je ferrum_syscall_process",
+    "cmp rax, 34",
+    "je ferrum_syscall_process",
+    "cmp rax, 62",
+    "je ferrum_syscall_process",
+    "cmp rax, 200",
+    "je ferrum_syscall_process",
+    "cmp rax, 234",
+    "je ferrum_syscall_process",
+    // sched_yield must reach the scheduler to switch (unit-024).
+    "cmp rax, 24",
+    "je ferrum_syscall_process",
     "jmp ferrum_syscall_dispatch_path",
     "ferrum_syscall_process:",
     "cmp byte ptr [rip + ferrum_proc_mode], 0",
@@ -6257,6 +6313,30 @@ core::arch::global_asm!(
     "inc dword ptr [rip + ferrum_gp_count]",
     "cmp byte ptr [rip + ferrum_user_active], 0",
     "je ferrum_gp_kernel",
+    // Same context capture as the page-fault handler (unit-024):
+    // a #GP in user mode is SIGSEGV on Linux.
+    "mov rax, qword ptr [rsp + 16]",
+    "mov qword ptr [rip + ferrum_saved_context + 0], rax",
+    "mov qword ptr [rip + ferrum_saved_context + 40], rax",
+    "mov rax, qword ptr [rsp + 40]",
+    "mov qword ptr [rip + ferrum_saved_context + 8], rax",
+    "mov rax, qword ptr [rsp + 32]",
+    "mov qword ptr [rip + ferrum_saved_context + 16], rax",
+    "mov qword ptr [rip + ferrum_saved_context + 104], rax",
+    "mov rax, qword ptr [rsp]",
+    "mov qword ptr [rip + ferrum_saved_context + 24], rax",
+    "mov qword ptr [rip + ferrum_saved_context + 32], rbx",
+    "mov qword ptr [rip + ferrum_saved_context + 48], rdx",
+    "mov qword ptr [rip + ferrum_saved_context + 56], rsi",
+    "mov qword ptr [rip + ferrum_saved_context + 64], rdi",
+    "mov qword ptr [rip + ferrum_saved_context + 72], rbp",
+    "mov qword ptr [rip + ferrum_saved_context + 80], r8",
+    "mov qword ptr [rip + ferrum_saved_context + 88], r9",
+    "mov qword ptr [rip + ferrum_saved_context + 96], r10",
+    "mov qword ptr [rip + ferrum_saved_context + 112], r12",
+    "mov qword ptr [rip + ferrum_saved_context + 120], r13",
+    "mov qword ptr [rip + ferrum_saved_context + 128], r14",
+    "mov qword ptr [rip + ferrum_saved_context + 136], r15",
     "mov rax, qword ptr [rsp + 8]",
     "mov qword ptr [rip + ferrum_user_fault_error], rax",
     "mov qword ptr [rip + ferrum_user_result_kind], 3",
@@ -7567,6 +7647,233 @@ const CHILD_CODE: &[u8] = &[
     0x63, 0x68, 0x69, 0x6c, 0x64, 0x0a,
 ];
 
+/// The signal program's machine code (unit-024). Source
+/// assembled and verified on the host; it runs as pid 1 with
+/// counters at 0x402100: installs SIGUSR1/SIGCHLD/SIGSEGV
+/// handlers with a restorer, checks SIGKILL/SIGSTOP cannot be
+/// caught or blocked, a blocked SIGUSR1 stays pending until
+/// unblocked and then runs the handler before rt_sigprocmask
+/// returns, kill existence and -ESRCH/-EINVAL, SIG_IGN; forks
+/// a pausing child killed by SIGUSR1 (pause -EINTR, SIGCHLD
+/// handler after the reap), a child that signals the parent
+/// (wait4 -EINTR) and stops itself (WUNTRACED status), is
+/// continued (WCONTINUED status) and terminated (SIGTERM
+/// status); forks a child that execve's /bin/sigchild; a child
+/// whose RX-text write is delivered to the SIGSEGV handler
+/// (exit 77); a child that SIGKILLs itself; tkill/tgkill; and
+/// a pausing child reached by a process-group kill. Each
+/// mismatch exits with its own code (120-163).
+const SIGNAL_CODE: &[u8] = &[
+    0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00, 0x48, 0x89, 0xe3, 0xbf, 0x0a, 0x00, 0x00,
+    0x00, 0x48, 0x8d, 0x35, 0xcb, 0x06, 0x00, 0x00, 0xe8, 0xff, 0x06, 0x00, 0x00, 0x48,
+    0x83, 0xf8, 0x00, 0x0f, 0x85, 0x79, 0x07, 0x00, 0x00, 0xbf, 0x11, 0x00, 0x00, 0x00,
+    0x48, 0x8d, 0x35, 0xc1, 0x06, 0x00, 0x00, 0xe8, 0xe4, 0x06, 0x00, 0x00, 0x48, 0x83,
+    0xf8, 0x00, 0x0f, 0x85, 0x68, 0x07, 0x00, 0x00, 0xbf, 0x0b, 0x00, 0x00, 0x00, 0x48,
+    0x8d, 0x35, 0xaf, 0x06, 0x00, 0x00, 0xe8, 0xc9, 0x06, 0x00, 0x00, 0x48, 0x83, 0xf8,
+    0x00, 0x0f, 0x85, 0x57, 0x07, 0x00, 0x00, 0xbf, 0x09, 0x00, 0x00, 0x00, 0x48, 0x8d,
+    0x35, 0x7a, 0x06, 0x00, 0x00, 0xe8, 0xae, 0x06, 0x00, 0x00, 0x48, 0x83, 0xf8, 0xea,
+    0x0f, 0x85, 0x46, 0x07, 0x00, 0x00, 0xbf, 0x13, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x35,
+    0x5f, 0x06, 0x00, 0x00, 0xe8, 0x93, 0x06, 0x00, 0x00, 0x48, 0x83, 0xf8, 0xea, 0x0f,
+    0x85, 0x35, 0x07, 0x00, 0x00, 0xbf, 0x20, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x35, 0x44,
+    0x06, 0x00, 0x00, 0xe8, 0x78, 0x06, 0x00, 0x00, 0x48, 0x83, 0xf8, 0xea, 0x0f, 0x85,
+    0x24, 0x07, 0x00, 0x00, 0xbf, 0x0a, 0x00, 0x00, 0x00, 0x31, 0xf6, 0x31, 0xd2, 0x49,
+    0xc7, 0xc2, 0x07, 0x00, 0x00, 0x00, 0xb8, 0x0d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48,
+    0x83, 0xf8, 0xea, 0x0f, 0x85, 0x0d, 0x07, 0x00, 0x00, 0xbf, 0x0a, 0x00, 0x00, 0x00,
+    0x31, 0xf6, 0x48, 0x8d, 0x53, 0x60, 0x49, 0xc7, 0xc2, 0x08, 0x00, 0x00, 0x00, 0xb8,
+    0x0d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0xf4, 0x06,
+    0x00, 0x00, 0x48, 0x8d, 0x05, 0xea, 0x05, 0x00, 0x00, 0x48, 0x39, 0x43, 0x60, 0x0f,
+    0x85, 0xe3, 0x06, 0x00, 0x00, 0x48, 0xf7, 0x43, 0x68, 0x00, 0x00, 0x00, 0x04, 0x0f,
+    0x84, 0xdf, 0x06, 0x00, 0x00, 0x48, 0xc7, 0x83, 0x80, 0x00, 0x00, 0x00, 0x00, 0x02,
+    0x00, 0x00, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0xb3, 0x80, 0x00, 0x00, 0x00,
+    0x48, 0x8d, 0x93, 0x88, 0x00, 0x00, 0x00, 0xe8, 0x1c, 0x06, 0x00, 0x00, 0x48, 0x83,
+    0xf8, 0x00, 0x0f, 0x85, 0xbc, 0x06, 0x00, 0x00, 0x48, 0x83, 0xbb, 0x88, 0x00, 0x00,
+    0x00, 0x00, 0x0f, 0x85, 0xb8, 0x06, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe,
+    0x0a, 0x00, 0x00, 0x00, 0xe8, 0x04, 0x06, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f,
+    0x85, 0xa9, 0x06, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x25, 0x00, 0x21, 0x40, 0x00, 0x00,
+    0x0f, 0x85, 0x9a, 0x06, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0xb3,
+    0x80, 0x00, 0x00, 0x00, 0x31, 0xd2, 0xe8, 0xc9, 0x05, 0x00, 0x00, 0x48, 0x83, 0xf8,
+    0x00, 0x0f, 0x85, 0x87, 0x06, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x25, 0x00, 0x21, 0x40,
+    0x00, 0x01, 0x0f, 0x85, 0x78, 0x06, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x25, 0x20, 0x21,
+    0x40, 0x00, 0x0a, 0x0f, 0x85, 0x73, 0x06, 0x00, 0x00, 0x48, 0xc7, 0x83, 0x80, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0xb3,
+    0x80, 0x00, 0x00, 0x00, 0x31, 0xd2, 0xe8, 0x83, 0x05, 0x00, 0x00, 0x48, 0x83, 0xf8,
+    0x00, 0x0f, 0x85, 0x55, 0x06, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x31, 0xf6,
+    0x48, 0x8d, 0x93, 0x88, 0x00, 0x00, 0x00, 0xe8, 0x66, 0x05, 0x00, 0x00, 0x48, 0x83,
+    0xf8, 0x00, 0x0f, 0x85, 0x38, 0x06, 0x00, 0x00, 0x48, 0xf7, 0x83, 0x88, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x04, 0x00, 0x0f, 0x85, 0x27, 0x06, 0x00, 0x00, 0xbf, 0x0f, 0x27,
+    0x00, 0x00, 0x31, 0xf6, 0xe8, 0x4e, 0x05, 0x00, 0x00, 0x48, 0x83, 0xf8, 0xfd, 0x0f,
+    0x85, 0x1b, 0x06, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x31, 0xf6, 0xe8, 0x38,
+    0x05, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0x0f, 0x06, 0x00, 0x00, 0xbf,
+    0x01, 0x00, 0x00, 0x00, 0xbe, 0x63, 0x00, 0x00, 0x00, 0xe8, 0x1f, 0x05, 0x00, 0x00,
+    0x48, 0x83, 0xf8, 0xea, 0x0f, 0x85, 0x00, 0x06, 0x00, 0x00, 0xbf, 0x0c, 0x00, 0x00,
+    0x00, 0xbe, 0x01, 0x00, 0x00, 0x00, 0xe8, 0xc3, 0x04, 0x00, 0x00, 0x48, 0x83, 0xf8,
+    0x00, 0x0f, 0x85, 0xf1, 0x05, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0x0c,
+    0x00, 0x00, 0x00, 0xe8, 0xed, 0x04, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85,
+    0xd8, 0x05, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x25, 0x00, 0x21, 0x40, 0x00, 0x01, 0x0f,
+    0x85, 0xc9, 0x05, 0x00, 0x00, 0x48, 0x8d, 0x35, 0xad, 0x06, 0x00, 0x00, 0xba, 0x28,
+    0x00, 0x00, 0x00, 0xe8, 0xed, 0x04, 0x00, 0x00, 0xe8, 0xce, 0x04, 0x00, 0x00, 0x48,
+    0x83, 0xf8, 0x00, 0x0f, 0x84, 0x6c, 0x03, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x02, 0x0f,
+    0x85, 0xa9, 0x05, 0x00, 0x00, 0xe8, 0xad, 0x04, 0x00, 0x00, 0xbf, 0x02, 0x00, 0x00,
+    0x00, 0xbe, 0x0a, 0x00, 0x00, 0x00, 0xe8, 0x96, 0x04, 0x00, 0x00, 0x48, 0x83, 0xf8,
+    0x00, 0x0f, 0x85, 0x95, 0x05, 0x00, 0x00, 0xbf, 0x02, 0x00, 0x00, 0x00, 0x31, 0xf6,
+    0xe8, 0x98, 0x04, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x02, 0x0f, 0x85, 0x7f, 0x05, 0x00,
+    0x00, 0x81, 0x3c, 0x25, 0x30, 0x21, 0x40, 0x00, 0x00, 0x21, 0x00, 0x00, 0x0f, 0x85,
+    0x78, 0x05, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x25, 0x10, 0x21, 0x40, 0x00, 0x01, 0x0f,
+    0x82, 0x73, 0x05, 0x00, 0x00, 0x48, 0x8d, 0x35, 0x57, 0x06, 0x00, 0x00, 0xba, 0x22,
+    0x00, 0x00, 0x00, 0xe8, 0x6f, 0x04, 0x00, 0x00, 0xe8, 0x50, 0x04, 0x00, 0x00, 0x48,
+    0x83, 0xf8, 0x00, 0x0f, 0x84, 0x0d, 0x03, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x03, 0x0f,
+    0x85, 0x53, 0x05, 0x00, 0x00, 0xbf, 0x03, 0x00, 0x00, 0x00, 0x31, 0xf6, 0xe8, 0x38,
+    0x04, 0x00, 0x00, 0x48, 0x83, 0xf8, 0xfc, 0x0f, 0x85, 0x3d, 0x05, 0x00, 0x00, 0x48,
+    0x83, 0x3c, 0x25, 0x00, 0x21, 0x40, 0x00, 0x02, 0x0f, 0x85, 0x38, 0x05, 0x00, 0x00,
+    0xbf, 0x03, 0x00, 0x00, 0x00, 0xbe, 0x02, 0x00, 0x00, 0x00, 0xe8, 0x10, 0x04, 0x00,
+    0x00, 0x48, 0x83, 0xf8, 0x03, 0x0f, 0x85, 0x29, 0x05, 0x00, 0x00, 0x81, 0x3c, 0x25,
+    0x30, 0x21, 0x40, 0x00, 0x7f, 0x13, 0x00, 0x00, 0x0f, 0x85, 0x1f, 0x05, 0x00, 0x00,
+    0xbf, 0x03, 0x00, 0x00, 0x00, 0xbe, 0x12, 0x00, 0x00, 0x00, 0xe8, 0xce, 0x03, 0x00,
+    0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0x0d, 0x05, 0x00, 0x00, 0xbf, 0x03, 0x00,
+    0x00, 0x00, 0xbe, 0x08, 0x00, 0x00, 0x00, 0xe8, 0xcd, 0x03, 0x00, 0x00, 0x48, 0x83,
+    0xf8, 0x03, 0x0f, 0x85, 0xf4, 0x04, 0x00, 0x00, 0x81, 0x3c, 0x25, 0x30, 0x21, 0x40,
+    0x00, 0xff, 0xff, 0x00, 0x00, 0x0f, 0x85, 0xea, 0x04, 0x00, 0x00, 0xbf, 0x03, 0x00,
+    0x00, 0x00, 0xbe, 0x0f, 0x00, 0x00, 0x00, 0xe8, 0x8b, 0x03, 0x00, 0x00, 0x48, 0x83,
+    0xf8, 0x00, 0x0f, 0x85, 0xd8, 0x04, 0x00, 0x00, 0xbf, 0x03, 0x00, 0x00, 0x00, 0x31,
+    0xf6, 0xe8, 0x8d, 0x03, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x03, 0x0f, 0x85, 0xc2, 0x04,
+    0x00, 0x00, 0x83, 0x3c, 0x25, 0x30, 0x21, 0x40, 0x00, 0x0f, 0x0f, 0x85, 0xbb, 0x04,
+    0x00, 0x00, 0x48, 0x8d, 0x35, 0x80, 0x05, 0x00, 0x00, 0xba, 0x32, 0x00, 0x00, 0x00,
+    0xe8, 0x76, 0x03, 0x00, 0x00, 0x48, 0xc7, 0x83, 0x80, 0x00, 0x00, 0x00, 0x00, 0x40,
+    0x00, 0x00, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0xb3, 0x80, 0x00, 0x00, 0x00,
+    0x31, 0xd2, 0xe8, 0x1f, 0x03, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0x89,
+    0x04, 0x00, 0x00, 0xe8, 0x2f, 0x03, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x84,
+    0x18, 0x02, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x04, 0x0f, 0x85, 0x70, 0x04, 0x00, 0x00,
+    0xbf, 0x04, 0x00, 0x00, 0x00, 0x31, 0xf6, 0xe8, 0x17, 0x03, 0x00, 0x00, 0x48, 0x83,
+    0xf8, 0x04, 0x0f, 0x85, 0x5a, 0x04, 0x00, 0x00, 0x81, 0x3c, 0x25, 0x30, 0x21, 0x40,
+    0x00, 0x00, 0x2c, 0x00, 0x00, 0x0f, 0x85, 0x50, 0x04, 0x00, 0x00, 0xbf, 0x01, 0x00,
+    0x00, 0x00, 0x48, 0x8d, 0xb3, 0x80, 0x00, 0x00, 0x00, 0x31, 0xd2, 0xe8, 0xc2, 0x02,
+    0x00, 0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0x33, 0x04, 0x00, 0x00, 0x48, 0x8d,
+    0x35, 0x1c, 0x05, 0x00, 0x00, 0xba, 0x2a, 0x00, 0x00, 0x00, 0xe8, 0xe0, 0x02, 0x00,
+    0x00, 0xe8, 0xc1, 0x02, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x84, 0xf8, 0x01,
+    0x00, 0x00, 0x48, 0x83, 0xf8, 0x05, 0x0f, 0x85, 0x10, 0x04, 0x00, 0x00, 0xbf, 0x05,
+    0x00, 0x00, 0x00, 0x31, 0xf6, 0xe8, 0xa9, 0x02, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x05,
+    0x0f, 0x85, 0xfa, 0x03, 0x00, 0x00, 0x81, 0x3c, 0x25, 0x30, 0x21, 0x40, 0x00, 0x00,
+    0x4d, 0x00, 0x00, 0x0f, 0x85, 0xf0, 0x03, 0x00, 0x00, 0xe8, 0x81, 0x02, 0x00, 0x00,
+    0x48, 0x83, 0xf8, 0x00, 0x0f, 0x84, 0xce, 0x01, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x06,
+    0x0f, 0x85, 0xde, 0x03, 0x00, 0x00, 0xbf, 0x06, 0x00, 0x00, 0x00, 0x31, 0xf6, 0xe8,
+    0x69, 0x02, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x06, 0x0f, 0x85, 0xc8, 0x03, 0x00, 0x00,
+    0x83, 0x3c, 0x25, 0x30, 0x21, 0x40, 0x00, 0x09, 0x0f, 0x85, 0xc1, 0x03, 0x00, 0x00,
+    0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0x0c, 0x00, 0x00, 0x00, 0xb8, 0xc8, 0x00, 0x00,
+    0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0xad, 0x03, 0x00, 0x00, 0xbf,
+    0xe7, 0x03, 0x00, 0x00, 0xbe, 0x01, 0x00, 0x00, 0x00, 0x31, 0xd2, 0xb8, 0xea, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfd, 0x0f, 0x85, 0x97, 0x03, 0x00, 0x00,
+    0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0x01, 0x00, 0x00, 0x00, 0x31, 0xd2, 0xb8, 0xea,
+    0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0x81, 0x03, 0x00,
+    0x00, 0xe8, 0xef, 0x01, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x84, 0x8d, 0x00,
+    0x00, 0x00, 0x48, 0x83, 0xf8, 0x07, 0x0f, 0x85, 0x6f, 0x03, 0x00, 0x00, 0xe8, 0xce,
+    0x01, 0x00, 0x00, 0x31, 0xff, 0xbe, 0x0a, 0x00, 0x00, 0x00, 0xe8, 0xba, 0x01, 0x00,
+    0x00, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0x54, 0x03, 0x00, 0x00, 0x48, 0x83, 0x3c,
+    0x25, 0x00, 0x21, 0x40, 0x00, 0x03, 0x0f, 0x85, 0x45, 0x03, 0x00, 0x00, 0xbf, 0x07,
+    0x00, 0x00, 0x00, 0x31, 0xf6, 0xe8, 0xad, 0x01, 0x00, 0x00, 0x48, 0x83, 0xf8, 0x07,
+    0x0f, 0x85, 0x36, 0x03, 0x00, 0x00, 0x81, 0x3c, 0x25, 0x30, 0x21, 0x40, 0x00, 0x00,
+    0x21, 0x00, 0x00, 0x0f, 0x85, 0x2c, 0x03, 0x00, 0x00, 0xbf, 0xff, 0xff, 0xff, 0xff,
+    0x31, 0xf6, 0xe8, 0x86, 0x01, 0x00, 0x00, 0x48, 0x83, 0xf8, 0xf6, 0x0f, 0x85, 0x1d,
+    0x03, 0x00, 0x00, 0x48, 0x8d, 0x35, 0xe3, 0x03, 0x00, 0x00, 0xba, 0x2a, 0x00, 0x00,
+    0x00, 0xe8, 0x7d, 0x01, 0x00, 0x00, 0x31, 0xff, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f,
+    0x05, 0x0f, 0x0b, 0xb8, 0x22, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc,
+    0x0f, 0x85, 0x6e, 0x01, 0x00, 0x00, 0xbf, 0x21, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0x0a, 0x00,
+    0x00, 0x00, 0xe8, 0x1a, 0x01, 0x00, 0x00, 0xbf, 0x03, 0x00, 0x00, 0x00, 0xbe, 0x13,
+    0x00, 0x00, 0x00, 0xe8, 0x0b, 0x01, 0x00, 0x00, 0xbf, 0x23, 0x00, 0x00, 0x00, 0xb8,
+    0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b, 0x48, 0x8d, 0x05, 0xcd, 0x02, 0x00,
+    0x00, 0x48, 0x89, 0x83, 0xa0, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x83, 0xa8, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x83, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x48, 0x8d, 0x3d, 0x9b, 0x02, 0x00, 0x00, 0x48, 0x8d, 0xb3, 0xa0, 0x00,
+    0x00, 0x00, 0x48, 0x8d, 0x93, 0xb0, 0x00, 0x00, 0x00, 0xb8, 0x3b, 0x00, 0x00, 0x00,
+    0x0f, 0x05, 0xbf, 0x24, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    0x0f, 0x0b, 0xc6, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, 0x90, 0xbf, 0x25, 0x00, 0x00,
+    0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b, 0xbf, 0x06, 0x00, 0x00,
+    0x00, 0xbe, 0x09, 0x00, 0x00, 0x00, 0xe8, 0x8a, 0x00, 0x00, 0x00, 0xbf, 0x26, 0x00,
+    0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b, 0x48, 0xff, 0x04,
+    0x25, 0x00, 0x21, 0x40, 0x00, 0x48, 0x89, 0x3c, 0x25, 0x20, 0x21, 0x40, 0x00, 0xc3,
+    0x48, 0xff, 0x04, 0x25, 0x10, 0x21, 0x40, 0x00, 0xc3, 0x48, 0xff, 0x04, 0x25, 0x18,
+    0x21, 0x40, 0x00, 0xbf, 0x4d, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f,
+    0x05, 0x0f, 0x0b, 0xb8, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b, 0x48, 0x89,
+    0x73, 0x40, 0x48, 0xc7, 0x43, 0x48, 0x00, 0x00, 0x00, 0x04, 0x48, 0x8d, 0x05, 0xe4,
+    0xff, 0xff, 0xff, 0x48, 0x89, 0x43, 0x50, 0x48, 0xc7, 0x43, 0x58, 0x00, 0x00, 0x00,
+    0x00, 0x48, 0x8d, 0x73, 0x40, 0x31, 0xd2, 0x49, 0xc7, 0xc2, 0x08, 0x00, 0x00, 0x00,
+    0xb8, 0x0d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3, 0x49, 0xc7, 0xc2, 0x08, 0x00, 0x00,
+    0x00, 0xb8, 0x0e, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3, 0xb8, 0x3e, 0x00, 0x00, 0x00,
+    0x0f, 0x05, 0xc3, 0xb8, 0x18, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3, 0xb8, 0x39, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0xc3, 0x89, 0xf2, 0xbe, 0x30, 0x21, 0x40, 0x00, 0x45, 0x31,
+    0xd2, 0xb8, 0x3d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3, 0xbf, 0x01, 0x00, 0x00, 0x00,
+    0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3, 0xbf, 0x22, 0x00, 0x00, 0x00, 0xe9,
+    0x7f, 0x01, 0x00, 0x00, 0xbf, 0x78, 0x00, 0x00, 0x00, 0xe9, 0x75, 0x01, 0x00, 0x00,
+    0xbf, 0x79, 0x00, 0x00, 0x00, 0xe9, 0x6b, 0x01, 0x00, 0x00, 0xbf, 0x7a, 0x00, 0x00,
+    0x00, 0xe9, 0x61, 0x01, 0x00, 0x00, 0xbf, 0x7b, 0x00, 0x00, 0x00, 0xe9, 0x57, 0x01,
+    0x00, 0x00, 0xbf, 0x7c, 0x00, 0x00, 0x00, 0xe9, 0x4d, 0x01, 0x00, 0x00, 0xbf, 0x7d,
+    0x00, 0x00, 0x00, 0xe9, 0x43, 0x01, 0x00, 0x00, 0xbf, 0x7e, 0x00, 0x00, 0x00, 0xe9,
+    0x39, 0x01, 0x00, 0x00, 0xbf, 0x7f, 0x00, 0x00, 0x00, 0xe9, 0x2f, 0x01, 0x00, 0x00,
+    0xbf, 0x80, 0x00, 0x00, 0x00, 0xe9, 0x25, 0x01, 0x00, 0x00, 0xbf, 0x81, 0x00, 0x00,
+    0x00, 0xe9, 0x1b, 0x01, 0x00, 0x00, 0xbf, 0x82, 0x00, 0x00, 0x00, 0xe9, 0x11, 0x01,
+    0x00, 0x00, 0xbf, 0x83, 0x00, 0x00, 0x00, 0xe9, 0x07, 0x01, 0x00, 0x00, 0xbf, 0x84,
+    0x00, 0x00, 0x00, 0xe9, 0xfd, 0x00, 0x00, 0x00, 0xbf, 0x85, 0x00, 0x00, 0x00, 0xe9,
+    0xf3, 0x00, 0x00, 0x00, 0xbf, 0x86, 0x00, 0x00, 0x00, 0xe9, 0xe9, 0x00, 0x00, 0x00,
+    0xbf, 0x87, 0x00, 0x00, 0x00, 0xe9, 0xdf, 0x00, 0x00, 0x00, 0xbf, 0x88, 0x00, 0x00,
+    0x00, 0xe9, 0xd5, 0x00, 0x00, 0x00, 0xbf, 0x89, 0x00, 0x00, 0x00, 0xe9, 0xcb, 0x00,
+    0x00, 0x00, 0xbf, 0x8a, 0x00, 0x00, 0x00, 0xe9, 0xc1, 0x00, 0x00, 0x00, 0xbf, 0x8b,
+    0x00, 0x00, 0x00, 0xe9, 0xb7, 0x00, 0x00, 0x00, 0xbf, 0x8c, 0x00, 0x00, 0x00, 0xe9,
+    0xad, 0x00, 0x00, 0x00, 0xbf, 0x8d, 0x00, 0x00, 0x00, 0xe9, 0xa3, 0x00, 0x00, 0x00,
+    0xbf, 0x8e, 0x00, 0x00, 0x00, 0xe9, 0x99, 0x00, 0x00, 0x00, 0xbf, 0x8f, 0x00, 0x00,
+    0x00, 0xe9, 0x8f, 0x00, 0x00, 0x00, 0xbf, 0x90, 0x00, 0x00, 0x00, 0xe9, 0x85, 0x00,
+    0x00, 0x00, 0xbf, 0x91, 0x00, 0x00, 0x00, 0xeb, 0x7e, 0xbf, 0x92, 0x00, 0x00, 0x00,
+    0xeb, 0x77, 0xbf, 0x93, 0x00, 0x00, 0x00, 0xeb, 0x70, 0xbf, 0x94, 0x00, 0x00, 0x00,
+    0xeb, 0x69, 0xbf, 0x95, 0x00, 0x00, 0x00, 0xeb, 0x62, 0xbf, 0x96, 0x00, 0x00, 0x00,
+    0xeb, 0x5b, 0xbf, 0x97, 0x00, 0x00, 0x00, 0xeb, 0x54, 0xbf, 0x98, 0x00, 0x00, 0x00,
+    0xeb, 0x4d, 0xbf, 0x99, 0x00, 0x00, 0x00, 0xeb, 0x46, 0xbf, 0x9a, 0x00, 0x00, 0x00,
+    0xeb, 0x3f, 0xbf, 0x9b, 0x00, 0x00, 0x00, 0xeb, 0x38, 0xbf, 0x9c, 0x00, 0x00, 0x00,
+    0xeb, 0x31, 0xbf, 0x9d, 0x00, 0x00, 0x00, 0xeb, 0x2a, 0xbf, 0x9e, 0x00, 0x00, 0x00,
+    0xeb, 0x23, 0xbf, 0x9f, 0x00, 0x00, 0x00, 0xeb, 0x1c, 0xbf, 0xa0, 0x00, 0x00, 0x00,
+    0xeb, 0x15, 0xbf, 0xa1, 0x00, 0x00, 0x00, 0xeb, 0x0e, 0xbf, 0xa2, 0x00, 0x00, 0x00,
+    0xeb, 0x07, 0xbf, 0xa3, 0x00, 0x00, 0x00, 0xeb, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00,
+    0x0f, 0x05, 0x0f, 0x0b, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x73, 0x69, 0x67, 0x63, 0x68,
+    0x69, 0x6c, 0x64, 0x00, 0x73, 0x69, 0x67, 0x63, 0x68, 0x69, 0x6c, 0x64, 0x00, 0x46,
+    0x65, 0x72, 0x72, 0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x73, 0x69, 0x67, 0x6e, 0x61,
+    0x6c, 0x20, 0x68, 0x61, 0x6e, 0x64, 0x6c, 0x65, 0x72, 0x20, 0x6d, 0x61, 0x73, 0x6b,
+    0x20, 0x69, 0x67, 0x6e, 0x6f, 0x72, 0x65, 0x20, 0x4f, 0x4b, 0x0a, 0x46, 0x65, 0x72,
+    0x72, 0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x73, 0x69, 0x67, 0x6e, 0x61, 0x6c, 0x20,
+    0x70, 0x61, 0x75, 0x73, 0x65, 0x20, 0x53, 0x49, 0x47, 0x43, 0x48, 0x4c, 0x44, 0x20,
+    0x4f, 0x4b, 0x0a, 0x46, 0x65, 0x72, 0x72, 0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x73,
+    0x69, 0x67, 0x6e, 0x61, 0x6c, 0x20, 0x45, 0x49, 0x4e, 0x54, 0x52, 0x20, 0x73, 0x74,
+    0x6f, 0x70, 0x20, 0x63, 0x6f, 0x6e, 0x74, 0x69, 0x6e, 0x75, 0x65, 0x20, 0x74, 0x65,
+    0x72, 0x6d, 0x69, 0x6e, 0x61, 0x74, 0x65, 0x20, 0x4f, 0x4b, 0x0a, 0x46, 0x65, 0x72,
+    0x72, 0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x73, 0x69, 0x67, 0x6e, 0x61, 0x6c, 0x20,
+    0x65, 0x78, 0x65, 0x63, 0x76, 0x65, 0x20, 0x72, 0x65, 0x73, 0x65, 0x74, 0x20, 0x70,
+    0x72, 0x65, 0x73, 0x65, 0x72, 0x76, 0x65, 0x20, 0x4f, 0x4b, 0x0a, 0x46, 0x65, 0x72,
+    0x72, 0x75, 0x6d, 0x4f, 0x53, 0x3a, 0x20, 0x73, 0x69, 0x67, 0x6e, 0x61, 0x6c, 0x20,
+    0x53, 0x49, 0x47, 0x53, 0x45, 0x47, 0x56, 0x20, 0x53, 0x49, 0x47, 0x4b, 0x49, 0x4c,
+    0x4c, 0x20, 0x67, 0x72, 0x6f, 0x75, 0x70, 0x20, 0x4f, 0x4b, 0x0a,
+];
+
+/// The /bin/sigchild program's machine code (unit-024), the
+/// execve target: the caught SIGUSR1 handler must have reset
+/// to SIG_DFL, the ignored SIGUSR2 must stay ignored and the
+/// blocked SIGTERM mask must be preserved; exits 44.
+/// Mismatches exit 50-53.
+const SIGCHILD_CODE: &[u8] = &[
+    0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00, 0x48, 0x89, 0xe3, 0xbf, 0x0a, 0x00, 0x00,
+    0x00, 0x31, 0xf6, 0x48, 0x8d, 0x53, 0x20, 0x49, 0xc7, 0xc2, 0x08, 0x00, 0x00, 0x00,
+    0xb8, 0x0d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x0f, 0x85, 0x8c,
+    0x00, 0x00, 0x00, 0x48, 0x83, 0x7b, 0x20, 0x00, 0x0f, 0x85, 0x81, 0x00, 0x00, 0x00,
+    0xbf, 0x0c, 0x00, 0x00, 0x00, 0x31, 0xf6, 0x48, 0x8d, 0x53, 0x20, 0x49, 0xc7, 0xc2,
+    0x08, 0x00, 0x00, 0x00, 0xb8, 0x0d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0x00, 0x75, 0x69, 0x48, 0x83, 0x7b, 0x20, 0x01, 0x75, 0x62, 0x31, 0xff, 0x31, 0xf6,
+    0x48, 0x8d, 0x53, 0x40, 0x49, 0xc7, 0xc2, 0x08, 0x00, 0x00, 0x00, 0xb8, 0x0e, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x00, 0x75, 0x4d, 0x48, 0xf7, 0x43, 0x40,
+    0x00, 0x40, 0x00, 0x00, 0x74, 0x43, 0x48, 0xc7, 0x43, 0x48, 0x00, 0x40, 0x00, 0x00,
+    0xbf, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x73, 0x48, 0x31, 0xd2, 0x49, 0xc7, 0xc2,
+    0x08, 0x00, 0x00, 0x00, 0xb8, 0x0e, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0x00, 0x75, 0x23, 0xbf, 0x2c, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f,
+    0x05, 0x0f, 0x0b, 0xbf, 0x32, 0x00, 0x00, 0x00, 0xeb, 0x15, 0xbf, 0x33, 0x00, 0x00,
+    0x00, 0xeb, 0x0e, 0xbf, 0x34, 0x00, 0x00, 0x00, 0xeb, 0x07, 0xbf, 0x35, 0x00, 0x00,
+    0x00, 0xeb, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b,
+];
+
 /// Unit-023: fork, execve and wait process model.
 ///
 /// FerrumOS now has real processes, the way Linux does: a process
@@ -7599,6 +7906,52 @@ const MAX_PROC_PAGES: usize = 8;
 const SIGSEGV: i32 = 11;
 const WNOHANG: u64 = 1;
 const WUNTRACED: u64 = 2;
+const WCONTINUED: u64 = 8;
+
+/// Unit-024: signals. Linux signal numbers and dispositions:
+/// 1 SIGHUP, 2 SIGINT, 3 SIGQUIT, 4 SIGILL, 5 SIGTRAP,
+/// 6 SIGABRT, 7 SIGBUS, 8 SIGFPE, 9 SIGKILL, 10 SIGUSR1,
+/// 11 SIGSEGV, 12 SIGUSR2, 13 SIGPIPE, 14 SIGALRM, 15 SIGTERM,
+/// 16 SIGSTKFLT, 17 SIGCHLD, 18 SIGCONT, 19 SIGSTOP,
+/// 20 SIGTSTP, 21 SIGTTIN, 22 SIGTTOU, 23 SIGURG, 24 SIGXCPU,
+/// 25 SIGXFSZ, 26 SIGVTALRM, 27 SIGPROF, 28 SIGWINCH,
+/// 29 SIGIO, 30 SIGPWR, 31 SIGSYS. Standard signals do not
+/// queue: a pending bit per signal is the whole queue, as on
+/// Linux. SIGKILL and SIGSTOP can never be caught, blocked or
+/// ignored.
+const SIGKILL: u64 = 9;
+const SIGCHLD: u64 = 17;
+const SIGCONT: u64 = 18;
+const SIGSTOP: u64 = 19;
+const SIG_DFL: u64 = 0;
+const SIG_IGN: u64 = 1;
+const SA_NOCLDSTOP: u64 = 1;
+const SA_NOCLDWAIT: u64 = 2;
+const SA_RESTORER: u64 = 0x0400_0000;
+const SA_RESTART: u64 = 0x1000_0000;
+const SA_NODEFER: u64 = 0x4000_0000;
+const SA_RESETHAND: u64 = 0x8000_0000;
+/// Magic at offset 8 of a signal frame, checked by rt_sigreturn
+/// so a forged return is SIGSEGV, not a context the user chose.
+const SIGNAL_FRAME_MAGIC: u64 = 0x4645_5252_554d_5347; // "FERRUMSG".
+
+/// Bit for signal `sig` in a pending/blocked mask.
+const fn sig_bit(sig: u64) -> u64 {
+    1u64 << (sig - 1)
+}
+
+/// Default action of a signal with no handler: 0 terminate,
+/// 1 ignore, 2 stop. SIGCHLD, SIGURG and SIGWINCH are ignored
+/// by default; the stop signals stop; SIGCONT resumes (and is
+/// otherwise ignored); everything else terminates, core-dump
+/// signals included (no core file is written).
+const fn sig_default_action(sig: u64) -> u8 {
+    match sig {
+        17 | 18 | 23 | 28 => 1,
+        19..=22 => 2,
+        _ => 0,
+    }
+}
 
 /// A saved ring-3 context. The layout is a contract with the
 /// syscall entry stub, which fills ferrum_saved_context at these
@@ -7656,6 +8009,7 @@ enum ProcState {
     Unused,
     Runnable,
     Waiting,
+    Stopped,
     Zombie,
 }
 
@@ -7688,6 +8042,22 @@ struct Process {
     wait_options: u64,
     wait_rusage: u64,
     pending_wait: bool,
+    /// Signal state (unit-024): one disposition per signal
+    /// (SIG_DFL, SIG_IGN or a handler address), the blocked and
+    /// pending masks, and whether a stop/continue still has to
+    /// be reported to a WUNTRACED/WCONTINUED wait.
+    handlers: [u64; 32],
+    sa_flags: [u64; 32],
+    sa_restorer: [u64; 32],
+    sa_mask: [u64; 32],
+    blocked: u64,
+    pending: u64,
+    pending_pause: bool,
+    stopped_reported: bool,
+    continued_pending: bool,
+    /// Set by sched_yield: skipped once while another process
+    /// is runnable, so a yielding parent lets its child run.
+    yielded: bool,
 }
 
 impl Process {
@@ -7709,6 +8079,16 @@ impl Process {
             wait_options: 0,
             wait_rusage: 0,
             pending_wait: false,
+            handlers: [SIG_DFL; 32],
+            sa_flags: [0; 32],
+            sa_restorer: [0; 32],
+            sa_mask: [0; 32],
+            blocked: 0,
+            pending: 0,
+            pending_pause: false,
+            stopped_reported: true,
+            continued_pending: false,
+            yielded: false,
         }
     }
 }
@@ -7921,6 +8301,272 @@ fn wait_matches(waiter: &Process, child: &Process) -> bool {
     }
 }
 
+
+/// Lowest pending signal that is not blocked, the order Linux
+/// delivers standard signals in.
+fn deliverable_signal(proc: &Process) -> Option<u64> {
+    let ready = proc.pending & !proc.blocked;
+    if ready == 0 {
+        None
+    } else {
+        Some(u64::from(ready.trailing_zeros()) + 1)
+    }
+}
+
+/// True when delivering `sig` would do something a blocked
+/// wait/pause must wake for: a handler, termination or a stop.
+/// Ignored and default-ignored signals never wake a sleeper.
+fn signal_wakes(proc: &Process, sig: u64) -> bool {
+    match proc.handlers[sig as usize] {
+        SIG_IGN => false,
+        SIG_DFL => sig_default_action(sig) != 1,
+        _ => true,
+    }
+}
+
+/// Send signal `sig` to process `idx`: set its pending bit and
+/// wake it when Linux would. SIGCONT also clears pending stop
+/// signals and resumes a stopped process; SIGKILL and SIGSTOP
+/// act even on a stopped or sleeping process.
+///
+/// # Safety
+/// Interrupts off and no user program running.
+unsafe fn send_signal(idx: usize, sig: u64) {
+    // SAFETY: single-threaded kernel; the table is only touched
+    // from the scheduler and its event handler.
+    unsafe {
+        let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+        if proc.state == ProcState::Unused || proc.state == ProcState::Zombie {
+            return;
+        }
+        if sig == SIGCONT {
+            proc.pending &= !(sig_bit(19) | sig_bit(20) | sig_bit(21) | sig_bit(22));
+            if proc.state == ProcState::Stopped {
+                proc.state = ProcState::Runnable;
+                proc.continued_pending = true;
+                let pid = proc.pid;
+                notify_parent(pid, true);
+            }
+            let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+            proc.pending |= sig_bit(sig);
+            if proc.state == ProcState::Waiting
+                && proc.blocked & sig_bit(sig) == 0
+                && signal_wakes(proc, sig)
+            {
+                proc.state = ProcState::Runnable;
+            }
+            return;
+        }
+        proc.pending |= sig_bit(sig);
+        if sig == SIGKILL || sig == SIGSTOP {
+            if proc.state == ProcState::Stopped || proc.state == ProcState::Waiting {
+                proc.state = ProcState::Runnable;
+            }
+        } else if proc.state == ProcState::Waiting
+            && proc.blocked & sig_bit(sig) == 0
+            && signal_wakes(proc, sig)
+        {
+            proc.state = ProcState::Runnable;
+        }
+    }
+}
+
+/// Tell the parent of `pid` its child changed state: wake a
+/// waiting parent so its wait can report, and send SIGCHLD
+/// unless the parent asked for SA_NOCLDSTOP on a stop/continue.
+///
+/// # Safety
+/// Interrupts off and no user program running.
+unsafe fn notify_parent(pid: u64, stop_or_continue: bool) {
+    // SAFETY: single-threaded kernel, table touched only here
+    // and in the scheduler.
+    unsafe {
+        let ppid = (0..MAX_PROCS)
+            .map(|i| *core::ptr::addr_of!(PROCESSES[i]))
+            .find(|proc| proc.pid == pid && proc.state != ProcState::Unused)
+            .map_or(0, |proc| proc.ppid);
+        if ppid == 0 {
+            return;
+        }
+        let mut i = 0;
+        while i < MAX_PROCS {
+            let parent = *core::ptr::addr_of!(PROCESSES[i]);
+            if parent.pid == ppid && parent.state != ProcState::Unused {
+                if parent.state == ProcState::Waiting {
+                    (*core::ptr::addr_of_mut!(PROCESSES[i])).state =
+                        ProcState::Runnable;
+                }
+                let no_cld_stop =
+                    parent.sa_flags[SIGCHLD as usize] & SA_NOCLDSTOP != 0;
+                if !(stop_or_continue && no_cld_stop) {
+                    send_signal(i, SIGCHLD);
+                }
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// End process `idx` with Linux wait `status`: close its
+/// descriptors (its table must be installed), leave a zombie
+/// for the parent unless the parent auto-reaps (SIGCHLD ignored
+/// or SA_NOCLDWAIT), reparent orphans to pid 1 and notify the
+/// parent. Returns true when pid 1 ended.
+///
+/// # Safety
+/// Interrupts off, no user program running, `idx` restored.
+unsafe fn terminate_process(idx: usize, status: i32) -> bool {
+    // SAFETY: the caller guarantees idx's table is installed.
+    unsafe {
+        close_installed_fds();
+        let pid = (*core::ptr::addr_of!(PROCESSES[idx])).pid;
+        let ppid = (*core::ptr::addr_of!(PROCESSES[idx])).ppid;
+        let auto_reap = pid != 1
+            && (0..MAX_PROCS).any(|i| {
+                let parent = *core::ptr::addr_of!(PROCESSES[i]);
+                parent.pid == ppid
+                    && parent.state != ProcState::Unused
+                    && (parent.handlers[SIGCHLD as usize] == SIG_IGN
+                        || parent.sa_flags[SIGCHLD as usize] & SA_NOCLDWAIT != 0)
+            });
+        let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+        proc.state = if auto_reap {
+            ProcState::Unused
+        } else {
+            ProcState::Zombie
+        };
+        proc.status = status;
+        proc.pending = 0;
+        proc.pending_wait = false;
+        proc.pending_pause = false;
+        let mut i = 0;
+        while i < MAX_PROCS {
+            let other = &mut *core::ptr::addr_of_mut!(PROCESSES[i]);
+            if other.state != ProcState::Unused && other.ppid == pid && pid != 1 {
+                other.ppid = 1;
+            }
+            i += 1;
+        }
+        notify_parent(pid, false);
+        pid == 1
+    }
+}
+
+/// What delivering pending signals did to a process.
+enum Delivery {
+    /// Run the (possibly handler) context now.
+    Run,
+    /// The process stopped; do not run it.
+    Stopped,
+    /// The process terminated; true when it was pid 1.
+    Terminated(bool),
+}
+
+/// Deliver process `idx`'s pending unblocked signals, lowest
+/// first, until one needs user mode (a handler), stops or
+/// terminates the process. A handler is entered the Linux way:
+/// a frame below the red zone holding the restorer return
+/// address, the old blocked mask and the interrupted context,
+/// the signal number in rdi, and the signal blocked for the
+/// duration unless SA_NODEFER. rt_sigreturn restores the frame.
+///
+/// # Safety
+/// Interrupts off, no user program running, `idx` restored.
+unsafe fn deliver_pending(idx: usize) -> Delivery {
+    // SAFETY: the caller guarantees idx's space is live.
+    unsafe {
+        loop {
+            let proc = *core::ptr::addr_of!(PROCESSES[idx]);
+            let Some(sig) = deliverable_signal(&proc) else {
+                return Delivery::Run;
+            };
+            let slot = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+            slot.pending &= !sig_bit(sig);
+            let handler = proc.handlers[sig as usize];
+            if handler == SIG_IGN {
+                continue;
+            }
+            if handler == SIG_DFL {
+                match sig_default_action(sig) {
+                    1 => continue,
+                    2 => {
+                        let slot = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        slot.state = ProcState::Stopped;
+                        slot.status = ((sig as i32) << 8) | 0x7F;
+                        slot.stopped_reported = false;
+                        notify_parent(proc.pid, true);
+                        return Delivery::Stopped;
+                    }
+                    _ => {
+                        return Delivery::Terminated(terminate_process(
+                            idx, sig as i32,
+                        ));
+                    }
+                }
+            }
+            // Caught signal: build the frame on the user stack.
+            let interrupted = proc.context;
+            let frame_base = (interrupted.rsp.wrapping_sub(128 + 192) & !0xF) | 8;
+            let words: [u64; 22] = [
+                proc.sa_restorer[sig as usize],
+                SIGNAL_FRAME_MAGIC,
+                proc.blocked,
+                sig,
+                interrupted.rip,
+                interrupted.rsp,
+                interrupted.rflags,
+                interrupted.rax,
+                interrupted.rbx,
+                interrupted.rcx,
+                interrupted.rdx,
+                interrupted.rsi,
+                interrupted.rdi,
+                interrupted.rbp,
+                interrupted.r8,
+                interrupted.r9,
+                interrupted.r10,
+                interrupted.r11,
+                interrupted.r12,
+                interrupted.r13,
+                interrupted.r14,
+                interrupted.r15,
+            ];
+            let mut bytes = [0u8; 176];
+            for (i, word) in words.iter().enumerate() {
+                bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            if !user_range_ok(frame_base, 176, true)
+                || !write_user_bytes(frame_base, &bytes)
+            {
+                // No usable stack for the frame: Linux forces
+                // SIGSEGV with the default disposition.
+                return Delivery::Terminated(terminate_process(
+                    idx, SIGSEGV,
+                ));
+            }
+            let slot = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+            if proc.sa_flags[sig as usize] & SA_RESETHAND != 0 {
+                slot.handlers[sig as usize] = SIG_DFL;
+                slot.sa_flags[sig as usize] = 0;
+                slot.sa_restorer[sig as usize] = 0;
+                slot.sa_mask[sig as usize] = 0;
+            }
+            slot.blocked |= proc.sa_mask[sig as usize];
+            if proc.sa_flags[sig as usize] & SA_NODEFER == 0 {
+                slot.blocked |= sig_bit(sig);
+            }
+            slot.blocked &= !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
+            slot.context.rip = handler;
+            slot.context.rsp = frame_base;
+            slot.context.rdi = sig;
+            slot.context.rsi = 0;
+            slot.context.rdx = 0;
+            return Delivery::Run;
+        }
+    }
+}
+
 /// Try to complete process `idx`'s wait now. Returns the wait4
 /// result when it completes (a reaped pid, -ECHILD, -EFAULT) or
 /// None when it would block. The waiter's address space must be
@@ -7934,14 +8580,23 @@ unsafe fn try_reap(idx: usize) -> Option<i64> {
     unsafe {
         let waiter = *core::ptr::addr_of!(PROCESSES[idx]);
         let mut any_child = false;
-        let mut zombie = None;
+        let mut reportable = None;
         let mut i = 0;
         while i < MAX_PROCS {
             let child = *core::ptr::addr_of!(PROCESSES[i]);
             if wait_matches(&waiter, &child) {
                 any_child = true;
-                if child.state == ProcState::Zombie && zombie.is_none() {
-                    zombie = Some(i);
+                // A zombie always reports; a stop reports once
+                // to WUNTRACED, a continue once to WCONTINUED
+                // (unit-024), with the Linux status encodings.
+                let reports = child.state == ProcState::Zombie
+                    || (child.state == ProcState::Stopped
+                        && !child.stopped_reported
+                        && waiter.wait_options & WUNTRACED != 0)
+                    || (child.continued_pending
+                        && waiter.wait_options & WCONTINUED != 0);
+                if reports && reportable.is_none() {
+                    reportable = Some(i);
                 }
             }
             i += 1;
@@ -7949,13 +8604,20 @@ unsafe fn try_reap(idx: usize) -> Option<i64> {
         if !any_child {
             return Some(-ECHILD);
         }
-        let child_idx = zombie?;
+        let child_idx = reportable?;
         let child = *core::ptr::addr_of!(PROCESSES[child_idx]);
+        let status = if child.state == ProcState::Zombie
+            || child.state == ProcState::Stopped
+        {
+            child.status
+        } else {
+            0xFFFF // WIFCONTINUED status.
+        };
         // Write the results before reaping: a bad status or
         // rusage pointer is -EFAULT and the zombie stays, as on
         // Linux the child is not reaped by a faulting wait.
         if waiter.wait_status != 0
-            && !write_user_bytes(waiter.wait_status, &child.status.to_le_bytes())
+            && !write_user_bytes(waiter.wait_status, &status.to_le_bytes())
         {
             return Some(-EFAULT);
         }
@@ -7965,9 +8627,15 @@ unsafe fn try_reap(idx: usize) -> Option<i64> {
             return Some(-EFAULT);
         }
         let slot = &mut *core::ptr::addr_of_mut!(PROCESSES[child_idx]);
-        slot.state = ProcState::Unused;
-        slot.pid = 0;
-        slot.ppid = 0;
+        if child.state == ProcState::Zombie {
+            slot.state = ProcState::Unused;
+            slot.pid = 0;
+            slot.ppid = 0;
+        } else if child.state == ProcState::Stopped {
+            slot.stopped_reported = true;
+        } else {
+            slot.continued_pending = false;
+        }
         Some(child.pid as i64)
     }
 }
@@ -7990,7 +8658,52 @@ unsafe fn close_installed_fds() {
     }
 }
 
-/// Handle one fork/execve/wait4 event from process `idx`, whose
+
+/// kill(2) target selection and delivery (unit-024): pid > 0
+/// that process, 0 the sender's process group, -1 every process
+/// except pid 1 and the sender, < -1 that process group.
+/// Signal 0 only checks existence. -ESRCH when nothing matches,
+/// -EINVAL for a signal outside 0..=31.
+///
+/// # Safety
+/// Interrupts off and no user program running.
+unsafe fn kill_targets(sender: usize, pid_arg: i64, sig: u64) -> i64 {
+    // SAFETY: single-threaded kernel, table touched only here
+    // and in the scheduler.
+    unsafe {
+        if sig > 31 {
+            return -EINVAL;
+        }
+        let sender_proc = *core::ptr::addr_of!(PROCESSES[sender]);
+        let mut found = false;
+        let mut i = 0;
+        while i < MAX_PROCS {
+            let proc = *core::ptr::addr_of!(PROCESSES[i]);
+            let matches = proc.state != ProcState::Unused
+                && match pid_arg {
+                    0 => proc.pgid == sender_proc.pgid,
+                    -1 => proc.pid != 1 && proc.pid != sender_proc.pid,
+                    pid if pid > 0 => proc.pid == pid as u64,
+                    pid => proc.pgid == (-pid) as u64,
+                };
+            if matches {
+                found = true;
+                if sig != 0 {
+                    send_signal(i, sig);
+                }
+            }
+            i += 1;
+        }
+        if found {
+            0
+        } else {
+            -ESRCH
+        }
+    }
+}
+
+/// Handle one process event (fork/execve/wait4, unit-023;
+/// signals, unit-024) from process `idx`, whose
 /// address space is live and whose saved context the entry stub
 /// left in ferrum_saved_context. Returns false only on an
 /// internal inconsistency the scheduler cannot continue from.
@@ -8036,6 +8749,13 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                 child.context = saved;
                 child.context.rax = 0;
                 child.pending_wait = false;
+                // Dispositions and the blocked mask are
+                // inherited; pending signals are not (unit-024).
+                child.pending = 0;
+                child.pending_pause = false;
+                child.stopped_reported = true;
+                child.continued_pending = false;
+                child.yielded = false;
                 *core::ptr::addr_of_mut!(PROCESSES[child_idx]) = child;
                 for page in 0..parent.page_count {
                     let src = core::ptr::addr_of!(PROC_FRAMES[idx][page].0)
@@ -8120,6 +8840,7 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                     b"/bin/child" => (Some(CHILD_CODE), false),
                     b"/bin/hello" => (Some(HELLO_CODE), false),
                     b"/bin/badelf" => (Some(HELLO_CODE), true),
+                    b"/bin/sigchild" => (Some(SIGCHILD_CODE), false),
                     _ => (None, false),
                 };
                 let Some(code) = code else {
@@ -8159,6 +8880,21 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                         proc.context.rflags = 0x202;
                         proc.state = ProcState::Runnable;
                         proc.pending_wait = false;
+                        proc.pending_pause = false;
+                        // Caught handlers reset to the default
+                        // across execve; ignored dispositions,
+                        // the blocked mask and pending signals
+                        // are preserved (unit-024).
+                        let mut sig = 1usize;
+                        while sig < 32 {
+                            if proc.handlers[sig] > SIG_IGN {
+                                proc.handlers[sig] = SIG_DFL;
+                                proc.sa_flags[sig] = 0;
+                                proc.sa_restorer[sig] = 0;
+                                proc.sa_mask[sig] = 0;
+                            }
+                            sig += 1;
+                        }
                         true
                     }
                     Err(err) => {
@@ -8177,7 +8913,7 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                 proc.wait_status = saved.rsi;
                 proc.wait_options = saved.rdx;
                 proc.wait_rusage = saved.r10;
-                if saved.rdx & !(WNOHANG | WUNTRACED) != 0 {
+                if saved.rdx & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
                     proc.context.rax = (-EINVAL) as u64;
                     proc.state = ProcState::Runnable;
                     return true;
@@ -8213,18 +8949,235 @@ unsafe fn handle_process_event(idx: usize) -> bool {
                 }
                 true
             }
+            SYS_RT_SIGACTION => {
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.state = ProcState::Runnable;
+                let sig = saved.rdi;
+                // rt_sigaction(signum, act, oldact, sigsetsize):
+                // the kernel sigaction is handler, flags,
+                // restorer and an 8-byte mask; sigsetsize must
+                // be 8. SIGKILL and SIGSTOP cannot be caught.
+                if !(1..=31).contains(&sig) || sig == SIGKILL || sig == SIGSTOP {
+                    proc.context.rax = (-EINVAL) as u64;
+                    return true;
+                }
+                if saved.r10 != 8 {
+                    proc.context.rax = (-EINVAL) as u64;
+                    return true;
+                }
+                let mut act = [0u8; 32];
+                if saved.rsi != 0 && !read_user_bytes(saved.rsi, &mut act) {
+                    proc.context.rax = (-EFAULT) as u64;
+                    return true;
+                }
+                let word = |bytes: &[u8; 32], at: usize| {
+                    u64::from_le_bytes([
+                        bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3],
+                        bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7],
+                    ])
+                };
+                if saved.rsi != 0
+                    && word(&act, 0) > SIG_IGN
+                    && word(&act, 8) & SA_RESTORER == 0
+                {
+                    // x86-64 requires a restorer trampoline.
+                    proc.context.rax = (-EINVAL) as u64;
+                    return true;
+                }
+                if saved.rdx != 0 {
+                    let mut old = [0u8; 32];
+                    let fields = [
+                        proc.handlers[sig as usize],
+                        proc.sa_flags[sig as usize],
+                        proc.sa_restorer[sig as usize],
+                        proc.sa_mask[sig as usize],
+                    ];
+                    for (i, field) in fields.iter().enumerate() {
+                        old[i * 8..i * 8 + 8]
+                            .copy_from_slice(&field.to_le_bytes());
+                    }
+                    if !write_user_bytes(saved.rdx, &old) {
+                        proc.context.rax = (-EFAULT) as u64;
+                        return true;
+                    }
+                }
+                if saved.rsi != 0 {
+                    proc.handlers[sig as usize] = word(&act, 0);
+                    proc.sa_flags[sig as usize] = word(&act, 8);
+                    proc.sa_restorer[sig as usize] = word(&act, 16);
+                    proc.sa_mask[sig as usize] =
+                        word(&act, 24) & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
+                }
+                proc.context.rax = 0;
+                true
+            }
+            SYS_RT_SIGPROCMASK => {
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.state = ProcState::Runnable;
+                // rt_sigprocmask(how, set, oldset, sigsetsize):
+                // how is SIG_BLOCK 0, SIG_UNBLOCK 1, SIG_SETMASK 2.
+                if saved.r10 != 8 || (saved.rsi != 0 && saved.rdi > 2) {
+                    proc.context.rax = (-EINVAL) as u64;
+                    return true;
+                }
+                let mut set = [0u8; 8];
+                if saved.rsi != 0 && !read_user_bytes(saved.rsi, &mut set) {
+                    proc.context.rax = (-EFAULT) as u64;
+                    return true;
+                }
+                if saved.rdx != 0
+                    && !write_user_bytes(saved.rdx, &proc.blocked.to_le_bytes())
+                {
+                    proc.context.rax = (-EFAULT) as u64;
+                    return true;
+                }
+                if saved.rsi != 0 {
+                    let mask = u64::from_le_bytes(set);
+                    proc.blocked = match saved.rdi {
+                        0 => proc.blocked | mask,
+                        1 => proc.blocked & !mask,
+                        _ => mask,
+                    };
+                    // SIGKILL and SIGSTOP can never be blocked;
+                    // asking is silently ignored, as on Linux.
+                    proc.blocked &= !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
+                }
+                proc.context.rax = 0;
+                true
+            }
+            SYS_RT_SIGRETURN => {
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.state = ProcState::Runnable;
+                // The restorer runs with rsp just past the
+                // return-address slot of the frame deliver_pending
+                // built; the frame holds the magic, the old
+                // blocked mask and the interrupted context.
+                let frame_base = saved.rsp.wrapping_sub(8);
+                let mut frame = [0u8; 176];
+                let frame_read = read_user_bytes(frame_base, &mut frame);
+                let word = |at: usize| {
+                    u64::from_le_bytes([
+                        frame[at], frame[at + 1], frame[at + 2], frame[at + 3],
+                        frame[at + 4], frame[at + 5], frame[at + 6], frame[at + 7],
+                    ])
+                };
+                if !frame_read || word(8) != SIGNAL_FRAME_MAGIC
+                {
+                    // A forged sigreturn is a forced SIGSEGV.
+                    proc.context = saved;
+                    proc.handlers[SIGSEGV as usize] = SIG_DFL;
+                    proc.blocked &= !sig_bit(SIGSEGV as u64);
+                    proc.pending |= sig_bit(SIGSEGV as u64);
+                    return true;
+                }
+                proc.blocked =
+                    word(16) & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
+                proc.context = UserContext {
+                    rip: word(32),
+                    rsp: word(40),
+                    rflags: word(48),
+                    rax: word(56),
+                    rbx: word(64),
+                    rcx: word(72),
+                    rdx: word(80),
+                    rsi: word(88),
+                    rdi: word(96),
+                    rbp: word(104),
+                    r8: word(112),
+                    r9: word(120),
+                    r10: word(128),
+                    r11: word(136),
+                    r12: word(144),
+                    r13: word(152),
+                    r14: word(160),
+                    r15: word(168),
+                };
+                true
+            }
+            SYS_PAUSE => {
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                // pause only ever returns -EINTR, after a handler
+                // has run; delivery happens before resuming.
+                proc.context.rax = (-EINTR) as u64;
+                if deliverable_signal(proc).is_some() {
+                    proc.state = ProcState::Runnable;
+                } else {
+                    proc.state = ProcState::Waiting;
+                    proc.pending_pause = true;
+                }
+                true
+            }
+            SYS_SCHED_YIELD => {
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.context.rax = 0;
+                proc.state = ProcState::Runnable;
+                proc.yielded = true;
+                true
+            }
+            SYS_KILL => {
+                let result = kill_targets(idx, saved.rdi as i64, saved.rsi);
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.context.rax = result as u64;
+                proc.state = ProcState::Runnable;
+                true
+            }
+            SYS_TKILL => {
+                // Single-threaded processes: tid is the pid.
+                let result = if saved.rdi == 0 || saved.rdi > i64::MAX as u64 {
+                    -ESRCH
+                } else {
+                    kill_targets(idx, saved.rdi as i64, saved.rsi)
+                };
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.context.rax = result as u64;
+                proc.state = ProcState::Runnable;
+                true
+            }
+            SYS_TGKILL => {
+                let (tgid, tid, sig) = (saved.rdi, saved.rsi, saved.rdx);
+                let exists = (0..MAX_PROCS).any(|i| {
+                    let proc = *core::ptr::addr_of!(PROCESSES[i]);
+                    proc.state != ProcState::Unused
+                        && proc.pid == tid
+                        && proc.pid == tgid
+                });
+                let result = if sig > 31 {
+                    -EINVAL
+                } else if !exists {
+                    -ESRCH
+                } else {
+                    kill_targets(idx, tid as i64, sig)
+                };
+                let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                proc.context = saved;
+                proc.context.rax = result as u64;
+                proc.state = ProcState::Runnable;
+                true
+            }
             _ => false,
         }
     }
 }
 
-/// Run pid 1 (the parent program) and its descendants until pid
+/// Run pid 1 (the given program) and its descendants until pid
 /// 1 exits. Returns how pid 1 ended: the run_user_context kind
 /// and its Linux wait status.
 ///
+/// Scheduling stays cooperative and deterministic (unit-023):
+/// the lowest runnable slot runs, a blocking wait or pause
+/// switches away, and pending signals are delivered on the way
+/// back to user mode (unit-024), interrupting a wait or pause
+/// with -EINTR unless the handler has SA_RESTART.
+///
 /// # Safety
 /// Interrupts off and ring-3 setup in place (unit-022).
-unsafe fn process_scheduler() -> Option<(u64, i32)> {
+unsafe fn process_scheduler(code: &[u8], argv0: &[u8]) -> Option<(u64, i32)> {
     // SAFETY: the caller guarantees ring-3 setup; the process
     // table, frames and syscall state are FerrumOS statics and
     // only this scheduler touches them while it runs.
@@ -8242,8 +9195,8 @@ unsafe fn process_scheduler() -> Option<(u64, i32)> {
         state.cwd_len = 1;
 
         let mut image = alloc::vec![0u8; 0x3000];
-        build_elf_image(PARENT_CODE, false, &mut image);
-        let loaded = load_elf_args(&image, &[b"parent"], &[]).ok()?;
+        build_elf_image(code, false, &mut image);
+        let loaded = load_elf_args(&image, &[argv0], &[]).ok()?;
         let init = &mut *core::ptr::addr_of_mut!(PROCESSES[0]);
         init.state = ProcState::Runnable;
         init.pid = 1;
@@ -8260,77 +9213,170 @@ unsafe fn process_scheduler() -> Option<(u64, i32)> {
         (core::ptr::addr_of!(ferrum_proc_mode) as *mut u8).write_volatile(1);
         let mut outcome = None;
         // A generous bound so a scheduler bug reports instead of
-        // spinning forever; the parent program needs ~20 rounds.
+        // spinning forever; the test programs need ~50 rounds.
         for _ in 0..10_000 {
-            let Some(idx) = (0..MAX_PROCS).find(|&i| {
+            let runnable = |i: usize| {
                 (*core::ptr::addr_of!(PROCESSES[i])).state == ProcState::Runnable
-            }) else {
+            };
+            let Some(idx) = (0..MAX_PROCS)
+                .find(|&i| runnable(i) && !(*core::ptr::addr_of!(PROCESSES[i])).yielded)
+                .or_else(|| (0..MAX_PROCS).find(|&i| runnable(i)))
+            else {
                 break;
             };
+            (*core::ptr::addr_of_mut!(PROCESSES[idx])).yielded = false;
             if !restore_process(idx) {
                 break;
             }
+            // Ignored signals are discarded, never delivered,
+            // and must not keep a sleeper awake.
+            {
+                let slot = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                let mut sig = 1u64;
+                while sig <= 31 {
+                    if slot.pending & sig_bit(sig) != 0
+                        && slot.blocked & sig_bit(sig) == 0
+                        && !signal_wakes(slot, sig)
+                    {
+                        slot.pending &= !sig_bit(sig);
+                    }
+                    sig += 1;
+                }
+            }
             // A woken waiter re-tries its wait against its own
-            // restored address space before it resumes.
-            if (*core::ptr::addr_of!(PROCESSES[idx])).pending_wait {
+            // restored address space before it resumes. A
+            // deliverable signal that would act interrupts the
+            // wait with -EINTR when there is nothing to report
+            // and the handler does not restart it (unit-024).
+            let proc = *core::ptr::addr_of!(PROCESSES[idx]);
+            if proc.pending_wait {
                 match try_reap(idx) {
                     Some(result) => {
-                        let proc =
+                        let slot =
                             &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
-                        proc.pending_wait = false;
-                        proc.context.rax = result as u64;
+                        slot.pending_wait = false;
+                        slot.context.rax = result as u64;
                     }
                     None => {
-                        let proc =
+                        let interrupting = deliverable_signal(&proc)
+                            .filter(|&sig| signal_wakes(&proc, sig));
+                        match interrupting {
+                            Some(sig)
+                                if proc.handlers[sig as usize] > SIG_IGN
+                                    && proc.sa_flags[sig as usize]
+                                        & SA_RESTART
+                                        != 0 =>
+                            {
+                                // Handler runs, wait restarts:
+                                // deliver below, keep waiting
+                                // afterwards via pending_wait.
+                                let slot = &mut *core::ptr::addr_of_mut!(
+                                    PROCESSES[idx]
+                                );
+                                slot.context.rax = (-EINTR) as u64;
+                            }
+                            Some(_) => {
+                                let slot = &mut *core::ptr::addr_of_mut!(
+                                    PROCESSES[idx]
+                                );
+                                slot.pending_wait = false;
+                                slot.context.rax = (-EINTR) as u64;
+                            }
+                            None => {
+                                let slot = &mut *core::ptr::addr_of_mut!(
+                                    PROCESSES[idx]
+                                );
+                                slot.state = ProcState::Waiting;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // A woken pause returns -EINTR once a handler is
+            // about to run; without a deliverable signal it
+            // sleeps again.
+            let proc = *core::ptr::addr_of!(PROCESSES[idx]);
+            if proc.pending_pause {
+                match deliverable_signal(&proc)
+                    .filter(|&sig| signal_wakes(&proc, sig))
+                {
+                    Some(_) => {
+                        let slot =
                             &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
-                        proc.state = ProcState::Waiting;
+                        slot.pending_pause = false;
+                        slot.context.rax = (-EINTR) as u64;
+                    }
+                    None => {
+                        let slot =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        slot.state = ProcState::Waiting;
                         continue;
                     }
+                }
+            }
+            // Deliver pending signals on the way to user mode.
+            // A restarted wait is re-entered after the handler
+            // returns: rt_sigreturn restores this context, and
+            // pending_wait makes the scheduler try the wait
+            // again before resuming it.
+            match deliver_pending(idx) {
+                Delivery::Run => {}
+                Delivery::Stopped => continue,
+                Delivery::Terminated(was_pid1) => {
+                    if was_pid1 {
+                        let status =
+                            (*core::ptr::addr_of!(PROCESSES[idx])).status;
+                        outcome = Some((2, status));
+                        break;
+                    }
+                    continue;
                 }
             }
             let context = (*core::ptr::addr_of!(PROCESSES[idx])).context;
             let kind = run_user_context(&context);
             match kind {
-                1..=3 => {
+                1 => {
                     let exit_code =
                         core::ptr::addr_of!(ferrum_user_exit_code).read_volatile();
-                    let status = if kind == 1 {
-                        ((exit_code & 0xFF) << 8) as i32
-                    } else {
-                        SIGSEGV
-                    };
-                    close_installed_fds();
-                    let pid = (*core::ptr::addr_of!(PROCESSES[idx])).pid;
-                    let proc = &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
-                    proc.state = ProcState::Zombie;
-                    proc.status = status;
-                    proc.pending_wait = false;
-                    // Orphans go to pid 1; a waiting parent wakes.
-                    let mut i = 0;
-                    while i < MAX_PROCS {
-                        let other =
-                            &mut *core::ptr::addr_of_mut!(PROCESSES[i]);
-                        if other.state != ProcState::Unused
-                            && other.ppid == pid
-                            && pid != 1
-                        {
-                            other.ppid = 1;
-                        }
-                        if other.state == ProcState::Waiting
-                            && other.pid
-                                == (*core::ptr::addr_of!(PROCESSES[idx])).ppid
-                        {
-                            other.state = ProcState::Runnable;
-                        }
-                        i += 1;
-                    }
-                    if pid == 1 {
+                    let status = ((exit_code & 0xFF) << 8) as i32;
+                    if terminate_process(idx, status) {
                         outcome = Some((kind, status));
+                        break;
+                    }
+                }
+                2 | 3 => {
+                    // A user fault is SIGSEGV. With a handler it
+                    // is delivered on the captured fault context
+                    // (the handler decides what happens next);
+                    // without one the process dies with the
+                    // signal status, as before unit-024.
+                    let proc = *core::ptr::addr_of!(PROCESSES[idx]);
+                    if proc.handlers[SIGSEGV as usize] > SIG_IGN
+                        && proc.blocked & sig_bit(SIGSEGV as u64) == 0
+                        && capture_process(idx)
+                    {
+                        let slot =
+                            &mut *core::ptr::addr_of_mut!(PROCESSES[idx]);
+                        slot.context =
+                            core::ptr::addr_of!(ferrum_saved_context)
+                                .read_volatile();
+                        slot.pending |= sig_bit(SIGSEGV as u64);
+                        slot.state = ProcState::Runnable;
+                    } else if terminate_process(idx, SIGSEGV) {
+                        outcome = Some((kind, SIGSEGV));
                         break;
                     }
                 }
                 4 => {
                     if !handle_process_event(idx) {
+                        break;
+                    }
+                    // The event may have written user memory
+                    // (wait status, old sigaction, old mask);
+                    // snapshot it so the next restore does not
+                    // roll those writes back.
+                    if !capture_process(idx) {
                         break;
                     }
                 }
@@ -8361,7 +9407,7 @@ fn process_model_check() -> bool {
     // SAFETY: interrupts are off and ring-3 setup from unit-022
     // is in place; the scheduler contract above holds.
     unsafe {
-        let Some((kind, status)) = process_scheduler() else {
+        let Some((kind, status)) = process_scheduler(PARENT_CODE, b"parent") else {
             serial_write("FerrumOS: process scheduler did not finish\n");
             return false;
         };
@@ -8392,6 +9438,53 @@ fn process_model_check() -> bool {
         }
         serial_write("FerrumOS: process table clean OK\n");
         serial_write("FerrumOS: unit-023 verified\n");
+        true
+    }
+}
+
+
+/// Unit-024 check: run the signal program as pid 1. Its own
+/// checks gate its exit code (handler delivery, masks, ignore,
+/// pause and wait interruption, stop/continue/terminate
+/// statuses, execve disposition rules, fault delivery,
+/// SIGKILL, tkill/tgkill and process-group kill); the kernel
+/// then verifies the table is clean with pids 2-7 allocated.
+fn signals_check() -> bool {
+    // SAFETY: interrupts are off and ring-3 setup from unit-022
+    // is in place; the scheduler contract above holds.
+    unsafe {
+        let Some((kind, status)) = process_scheduler(SIGNAL_CODE, b"signal")
+        else {
+            serial_write("FerrumOS: signal scheduler did not finish\n");
+            return false;
+        };
+        if kind != 1 || status != 0 {
+            serial_write("FerrumOS: signal program kind ");
+            serial_write_u64(kind);
+            serial_write(" status ");
+            serial_write_u64(status as u64);
+            serial_write("\n");
+            return false;
+        }
+        let next_pid = core::ptr::addr_of!(NEXT_PID).read_volatile();
+        let mut live = 0u64;
+        let mut i = 0;
+        while i < MAX_PROCS {
+            let proc = *core::ptr::addr_of!(PROCESSES[i]);
+            if proc.state == ProcState::Runnable
+                || proc.state == ProcState::Waiting
+                || proc.state == ProcState::Stopped
+                || (proc.state == ProcState::Zombie && proc.pid != 1)
+            {
+                live += 1;
+            }
+            i += 1;
+        }
+        if next_pid != 8 || live != 0 || sys(SYS_GETPID, 0, 0, 0) != 1 {
+            serial_write("FerrumOS: signal process table not clean\n");
+            return false;
+        }
+        serial_write("FerrumOS: unit-024 verified\n");
         true
     }
 }
@@ -8533,6 +9626,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !process_model_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !signals_check() {
         debug_exit(0x11);
         halt_loop()
     }
