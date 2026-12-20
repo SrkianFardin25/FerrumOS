@@ -127,3 +127,11 @@ Build, verify, and push tooling lives outside the repo at
 verify.sh builds the whole kernel, runs clippy, and boots in QEMU;
 it fails if QEMU is missing. push.py pushes via the secure token and
 only includes files that exist.
+
+## 11. Two-agent rule (user order, 2026-12-20)
+
+Two agents have the same task. The other agent works on the main
+branch. This agent works only on exact-linux-tree. Never touch,
+edit, commit to, or push main or the other agent's code. Reading
+main to see what the other agent is doing is allowed, read-only.
+The other agent likewise does not touch this branch's code.
