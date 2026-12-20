@@ -4,7 +4,7 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-031 — signalfd (signalfd/signalfd4, signal mask, signalfd_siginfo read, poll/epoll readiness)
+- unit-032 — inotify (inotify_init1, inotify_add_watch, inotify_rm_watch, event read, poll/epoll readiness)
 
 ## Done
 
@@ -41,6 +41,7 @@ STATUS: IN PROGRESS
 | unit-028 pipe capacity (Linux default 64 KiB, F_GETPIPE_SZ/F_SETPIPE_SZ) | 2b50b2c | G1-G5 |
 | unit-029 eventfd (eventfd/eventfd2, counter, semaphore mode, poll/epoll readiness) | 199b13d | G1-G5 |
 | unit-030 timerfd (timerfd_create, timerfd_settime, timerfd_gettime, expiration read, poll/epoll readiness) | 52ab65e | G1-G5 |
+| unit-031 signalfd (signalfd/signalfd4, signal mask, signalfd_siginfo read, poll/epoll readiness) | b4998aa | G1-G5 |
 
 ## Parked
 
@@ -77,3 +78,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-027 done, G1-G5 pass, commit 4c42470
 - 2026-12-20 unit-029 done, G1-G5 pass, commit 199b13d
 - 2026-12-20 unit-030 done, G1-G5 pass, commit 52ab65e
+- 2026-12-20 unit-031 done, G1-G5 pass, commit b4998aa
