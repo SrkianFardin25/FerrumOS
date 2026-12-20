@@ -28,6 +28,9 @@ EXPECTED = [
     "FerrumOS: key pressed: b",
     "FerrumOS: keyboard OK",
     "milestone 2 verified",
+    "FerrumOS: pool 65536 bytes pattern OK",
+    "FerrumOS: pages 16 x 4096 pattern OK",
+    "milestone 3 verified",
 ]
 
 
@@ -107,7 +110,7 @@ def main():
         if marker not in log:
             print(f"FAIL: marker not in serial log: {marker}", file=sys.stderr)
             return 1
-    print("PASS: FerrumOS boot, keyboard and timer verified")
+    print("PASS: FerrumOS milestones verified")
     return 0
 
 

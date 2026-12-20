@@ -59,11 +59,11 @@ struct BootServices {
     _header: [u8; 24],
     _raise_tpl: usize,
     _restore_tpl: usize,
-    _allocate_pages: usize,
-    _free_pages: usize,
+    allocate_pages: extern "efiapi" fn(u32, u32, usize, *mut u64) -> EfiStatus,
+    free_pages: extern "efiapi" fn(u64, usize) -> EfiStatus,
     _get_memory_map: usize,
-    _allocate_pool: usize,
-    _free_pool: usize,
+    allocate_pool: extern "efiapi" fn(u32, usize, *mut *mut core::ffi::c_void) -> EfiStatus,
+    free_pool: extern "efiapi" fn(*mut core::ffi::c_void) -> EfiStatus,
     create_event: extern "efiapi" fn(
         u32,
         usize,
@@ -250,6 +250,74 @@ fn keyboard_and_timer(system_table: *mut EfiSystemTable) -> bool {
     }
 }
 
+/// Fill memory with a pattern and read it back byte for byte.
+///
+/// # Safety
+/// `ptr` must be valid for `len` bytes.
+unsafe fn pattern_check(ptr: *mut u8, len: usize) -> bool {
+    for i in 0..len {
+        ptr.add(i).write_volatile(((i * 31 + 7) & 0xFF) as u8);
+    }
+    for i in 0..len {
+        if ptr.add(i).read_volatile() != ((i * 31 + 7) & 0xFF) as u8 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Milestone 3: allocate memory, verify it, free it.
+///
+/// A 64 KiB pool allocation and 16 pages (64 KiB) of page allocation
+/// are each filled with a pattern and read back. This is the first
+/// step of the memory subsystem; paging and a Rust heap come later.
+fn memory_check(system_table: *mut EfiSystemTable) -> bool {
+    const EFI_LOADER_DATA: u32 = 2;
+    const ALLOCATE_ANY_PAGES: u32 = 0;
+    unsafe {
+        let boot_services = (*system_table).boot_services;
+        if boot_services.is_null() {
+            serial_write("FerrumOS: boot services missing\n");
+            return false;
+        }
+
+        let mut pool: *mut core::ffi::c_void = ptr::null_mut();
+        let status = ((*boot_services).allocate_pool)(EFI_LOADER_DATA, 65_536, &mut pool);
+        if status != 0 || pool.is_null() {
+            serial_write("FerrumOS: pool allocation failed\n");
+            return false;
+        }
+        let pool_ok = pattern_check(pool as *mut u8, 65_536);
+        let free_status = ((*boot_services).free_pool)(pool);
+        serial_write("FerrumOS: pool 65536 bytes pattern ");
+        serial_write(if pool_ok { "OK\n" } else { "FAILED\n" });
+
+        let mut pages: u64 = 0;
+        let status = ((*boot_services).allocate_pages)(
+            ALLOCATE_ANY_PAGES,
+            EFI_LOADER_DATA,
+            16,
+            &mut pages,
+        );
+        if status != 0 || pages == 0 {
+            serial_write("FerrumOS: page allocation failed\n");
+            return false;
+        }
+        let pages_ok = pattern_check(pages as *mut u8, 16 * 4096);
+        let free_pages_status = ((*boot_services).free_pages)(pages, 16);
+        serial_write("FerrumOS: pages 16 x 4096 pattern ");
+        serial_write(if pages_ok { "OK\n" } else { "FAILED\n" });
+
+        if pool_ok && pages_ok && free_status == 0 && free_pages_status == 0 {
+            serial_write("FerrumOS: milestone 3 verified\n");
+            true
+        } else {
+            serial_write("FerrumOS: milestone 3 failed\n");
+            false
+        }
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -300,6 +368,10 @@ pub extern "efiapi" fn efi_main(
     serial_write("FerrumOS: banner printed, milestone 1 verified\n");
 
     if !keyboard_and_timer(system_table) {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !memory_check(system_table) {
         debug_exit(0x11);
         halt_loop()
     }
