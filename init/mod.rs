@@ -93,6 +93,14 @@ pub fn start_kernel(write: Writer, system_table: usize) -> bool {
         }
     }
 
+    // Memory management before the core kernel, as in Linux
+    // (mm_init runs before sched_init): buddy + slab allocators,
+    // our own page tables, demand paging.
+    if !crate::mm::init(write, system_table) {
+        write("init/ FAIL: mm/ bring-up failed\r\n");
+        return false;
+    }
+
     // Core kernel: scheduler, tasks, signals, locking, timers.
     if !crate::kernel::init(write) {
         write("init/ FAIL: kernel/ bring-up failed\r\n");

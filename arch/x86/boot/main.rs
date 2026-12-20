@@ -6,6 +6,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod compressed;
 #[path = "../../../init/mod.rs"]
 mod init;
@@ -13,6 +15,8 @@ mod init;
 mod arch_kernel;
 #[path = "../../../kernel/mod.rs"]
 mod kernel;
+#[path = "../../../mm/mod.rs"]
+mod mm;
 mod startup;
 
 use core::panic::PanicInfo;
