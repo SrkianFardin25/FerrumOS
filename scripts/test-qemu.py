@@ -85,6 +85,15 @@ EXPECTED = [
     "FerrumOS: diskfs read persist.txt OK",
     "FerrumOS: diskfs checksum OK",
     "unit-016 verified",
+    "FerrumOS: virtio-net found at PCI",
+    "FerrumOS: virtio-net MMIO identity mapped OK",
+    "FerrumOS: virtio-net MAC 52:54:00:12:34:56 OK",
+    "FerrumOS: virtio-net link up OK",
+    "FerrumOS: virtio-net ARP request sent OK",
+    "FerrumOS: virtio-net ARP reply 10.0.2.2 OK",
+    "FerrumOS: virtio-net ICMP echo request sent OK",
+    "FerrumOS: virtio-net ICMP echo reply OK",
+    "unit-017 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
@@ -125,6 +134,13 @@ def run_boot(label, disk_img):
         "-monitor", f"unix:{MONITOR_SOCK},server,nowait",
         "-drive", f"if=none,id=ferrumdisk,format=raw,file={disk_img}",
         "-device", "virtio-blk-pci,drive=ferrumdisk,disable-legacy=on",
+        # User networking acts as a small LAN: gateway 10.0.2.2
+        # answers ARP and ICMP echo for the guest at 10.0.2.15, so
+        # unit-017 proves real packets leave and arrive.
+        "-netdev", "user,id=ferrumnet",
+        "-device",
+        "virtio-net-pci,netdev=ferrumnet,disable-legacy=on,"
+        "mac=52:54:00:12:34:56",
         "-device", "VGA,vgamem_mb=16",
         "-display", "vnc=:99",
     ])

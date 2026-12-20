@@ -2774,6 +2774,652 @@ fn diskfs_check(disk: &mut VirtioBlk) -> bool {
     true
 }
 
+/// Unit-017: NIC driver (virtio-net) — real packets leave and arrive.
+///
+/// FerrumOS finds the virtio network device on the PCI bus (vendor
+/// 0x1AF4, device 0x1041 modern or 0x1000 transitional), walks its
+/// virtio PCI capabilities exactly as the unit-015 disk driver does,
+/// negotiates VIRTIO_F_VERSION_1 plus VIRTIO_NET_F_MAC and
+/// VIRTIO_NET_F_STATUS when offered, and sets up the two split
+/// virtqueues every virtio-net device has: queue 0 receive, queue 1
+/// transmit. Receive buffers are posted before DRIVER_OK so no
+/// incoming packet can be missed, and both queues are polled (no IRQ
+/// needed yet). Reference behaviour, as in the Linux virtio_net
+/// driver and the virtio specification: every packet on either queue
+/// is preceded by the 12-byte virtio-net header (the merged-receive
+/// form VERSION_1 implies), the device MAC lives in device config,
+/// and a transmitted Ethernet frame really leaves the machine. The
+/// check proves that end to end against the QEMU user-networking
+/// stack, which behaves like a small LAN (gateway 10.0.2.2, guest
+/// 10.0.2.15): an ARP request (RFC 826) broadcast by FerrumOS gets a
+/// real ARP reply back, then an ICMP echo request (RFC 792) to the
+/// gateway gets a real echo reply with matching id, sequence and
+/// payload. Nothing is looped back inside the kernel.
+const NET_VQ_SIZE: usize = 8;
+const NET_BUFFER_SIZE: usize = 2048;
+const NET_HEADER_SIZE: usize = 12;
+const NET_RX_BUFFER_COUNT: usize = 4;
+const NET_GUEST_IP: [u8; 4] = [10, 0, 2, 15];
+const NET_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+
+#[repr(C, align(16))]
+struct NetDescTable([VirtqDesc; NET_VQ_SIZE]);
+
+#[repr(C, align(16))]
+struct NetAvailRing {
+    flags: u16,
+    idx: u16,
+    ring: [u16; NET_VQ_SIZE],
+    used_event: u16,
+}
+
+#[repr(C, align(16))]
+struct NetUsedRing {
+    flags: u16,
+    idx: u16,
+    ring: [VirtqUsedElem; NET_VQ_SIZE],
+    avail_event: u16,
+}
+
+#[repr(align(16))]
+struct NetRxBuffers([u8; NET_BUFFER_SIZE * NET_RX_BUFFER_COUNT]);
+
+#[repr(align(16))]
+struct NetTxBuffer([u8; NET_BUFFER_SIZE]);
+
+static mut NET_RX_DESC: NetDescTable =
+    NetDescTable([VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 }; NET_VQ_SIZE]);
+static mut NET_RX_AVAIL: NetAvailRing = NetAvailRing {
+    flags: 0,
+    idx: 0,
+    ring: [0; NET_VQ_SIZE],
+    used_event: 0,
+};
+static mut NET_RX_USED: NetUsedRing = NetUsedRing {
+    flags: 0,
+    idx: 0,
+    ring: [VirtqUsedElem { id: 0, len: 0 }; NET_VQ_SIZE],
+    avail_event: 0,
+};
+static mut NET_TX_DESC: NetDescTable =
+    NetDescTable([VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 }; NET_VQ_SIZE]);
+static mut NET_TX_AVAIL: NetAvailRing = NetAvailRing {
+    flags: 0,
+    idx: 0,
+    ring: [0; NET_VQ_SIZE],
+    used_event: 0,
+};
+static mut NET_TX_USED: NetUsedRing = NetUsedRing {
+    flags: 0,
+    idx: 0,
+    ring: [VirtqUsedElem { id: 0, len: 0 }; NET_VQ_SIZE],
+    avail_event: 0,
+};
+static mut NET_RX_BUFFERS: NetRxBuffers =
+    NetRxBuffers([0; NET_BUFFER_SIZE * NET_RX_BUFFER_COUNT]);
+static mut NET_TX_BUFFER: NetTxBuffer = NetTxBuffer([0; NET_BUFFER_SIZE]);
+
+/// A located virtio-net device with receive and transmit queues ready.
+struct VirtioNet {
+    rx_notify: u64,
+    tx_notify: u64,
+    mac: [u8; 6],
+    rx_avail_idx: u16,
+    rx_used_idx: u16,
+    tx_avail_idx: u16,
+    tx_used_idx: u16,
+}
+
+/// Print one byte as two lowercase hex digits on the serial log.
+fn serial_write_hex_byte(value: u8) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let text = [
+        DIGITS[(value >> 4) as usize],
+        DIGITS[(value & 0xF) as usize],
+    ];
+    if let Ok(text) = core::str::from_utf8(&text) {
+        serial_write(text);
+    }
+}
+
+/// Set up one virtio-net queue and return its notify address.
+///
+/// # Safety
+/// `common` and the notify region must be the mapped config regions
+/// of the virtio-net device, and desc/avail/used must point at the
+/// queue's FerrumOS statics, which the device will DMA into.
+unsafe fn net_setup_queue(
+    common: u64,
+    queue: u16,
+    desc: u64,
+    avail: u64,
+    used: u64,
+    notify_base: u64,
+    notify_multiplier: u32,
+) -> Option<u64> {
+    // SAFETY: caller guarantees the config regions and queue statics.
+    // The avail ring starts empty with NO_INTERRUPT set because this
+    // driver polls the used ring; the used ring starts empty.
+    unsafe {
+        mmio_write::<u16>(common + VIRTIO_COMMON_QUEUE_SELECT, queue);
+        let max_queue_size = mmio_read::<u16>(common + VIRTIO_COMMON_QUEUE_SIZE);
+        if max_queue_size == 0 {
+            return None;
+        }
+        let queue_size = core::cmp::min(max_queue_size, NET_VQ_SIZE as u16);
+        mmio_write::<u16>(common + VIRTIO_COMMON_QUEUE_SIZE, queue_size);
+        mmio_write::<u16>(common + VIRTIO_COMMON_QUEUE_MSIX_VECTOR, 0xFFFF);
+        (avail as *mut u16).write_volatile(1); // VIRTQ_AVAIL_F_NO_INTERRUPT
+        (avail as *mut u16).add(1).write_volatile(0);
+        (used as *mut u16).write_volatile(0);
+        (used as *mut u16).add(1).write_volatile(0);
+        mmio_write::<u64>(common + VIRTIO_COMMON_QUEUE_DESC, desc);
+        mmio_write::<u64>(common + VIRTIO_COMMON_QUEUE_AVAIL, avail);
+        mmio_write::<u64>(common + VIRTIO_COMMON_QUEUE_USED, used);
+        let notify_off = mmio_read::<u16>(common + VIRTIO_COMMON_QUEUE_NOTIFY_OFF) as u64;
+        mmio_write::<u16>(common + VIRTIO_COMMON_QUEUE_ENABLE, 1);
+        if mmio_read::<u16>(common + VIRTIO_COMMON_QUEUE_ENABLE) != 1 {
+            return None;
+        }
+        Some(notify_base + notify_off * notify_multiplier as u64)
+    }
+}
+
+/// Find and initialise the virtio-net device, with receive buffers
+/// already posted. Returns None (after printing the reason) when no
+/// usable device is present.
+fn virtio_net_init() -> Option<VirtioNet> {
+    // SAFETY: PCI config reads are side-effect free; config writes
+    // below only set memory-space/bus-master enable on the found
+    // virtio-net function. MMIO accesses go to the BAR regions the
+    // device itself advertises in its virtio capabilities, mapped by
+    // identity_map_mmio before first use. The virtqueue buffers are
+    // FerrumOS statics, identity-mapped, so their virtual addresses
+    // are the physical addresses the device DMAs to and from.
+    // Interrupts are off for this single-threaded polling driver.
+    unsafe {
+        // Scan the PCI bus for a virtio network device.
+        let mut found: Option<(u8, u8, u8)> = None;
+        'scan: for bus in 0..=255u16 {
+            for device in 0..32u8 {
+                for function in 0..8u8 {
+                    let id = pci_config_read(bus as u8, device, function, 0);
+                    let vendor = (id & 0xFFFF) as u16;
+                    let dev_id = (id >> 16) as u16;
+                    if vendor == 0x1AF4 && (dev_id == 0x1041 || dev_id == 0x1000) {
+                        found = Some((bus as u8, device, function));
+                        break 'scan;
+                    }
+                    if function == 0 && vendor == 0xFFFF {
+                        break; // No device in this slot.
+                    }
+                }
+            }
+        }
+        let (bus, device, function) = match found {
+            Some(slot) => slot,
+            None => {
+                serial_write("FerrumOS: virtio-net device not found\n");
+                return None;
+            }
+        };
+        serial_write("FerrumOS: virtio-net found at PCI ");
+        serial_write_u64(bus as u64);
+        serial_write(":");
+        serial_write_u64(device as u64);
+        serial_write(".");
+        serial_write_u64(function as u64);
+        serial_write("\n");
+
+        // Enable memory-space decoding and bus mastering (DMA).
+        let command_status = pci_config_read(bus, device, function, 0x04);
+        pci_config_write(
+            bus,
+            device,
+            function,
+            0x04,
+            (command_status & 0xFFFF) | 0x0006,
+        );
+
+        // Walk the capability list for the virtio config regions.
+        let mut common: Option<u64> = None;
+        let mut notify: Option<u64> = None;
+        let mut notify_multiplier: u32 = 0;
+        let mut device_cfg: Option<u64> = None;
+        let mut cap_ptr = (pci_config_read(bus, device, function, 0x34) & 0xFF) as u8;
+        let mut caps_seen = 0;
+        while cap_ptr != 0 && caps_seen < 64 {
+            caps_seen += 1;
+            let cap = pci_config_read(bus, device, function, cap_ptr);
+            let cap_id = (cap & 0xFF) as u8;
+            let next = ((cap >> 8) & 0xFF) as u8;
+            if cap_id == 0x09 {
+                // Vendor-specific: virtio capability structure.
+                let cfg_type = ((cap >> 24) & 0xFF) as u8;
+                let bar = (pci_config_read(bus, device, function, cap_ptr + 4) & 0xFF) as u8;
+                let offset = pci_config_read(bus, device, function, cap_ptr + 8) as u64;
+                if let Some(base) = pci_bar_base(bus, device, function, bar) {
+                    match cfg_type {
+                        1 => common = Some(base + offset),
+                        2 => {
+                            notify = Some(base + offset);
+                            notify_multiplier =
+                                pci_config_read(bus, device, function, cap_ptr + 16);
+                        }
+                        4 => device_cfg = Some(base + offset),
+                        _ => {}
+                    }
+                }
+            }
+            cap_ptr = next;
+        }
+        let (common, notify_base, device_cfg) = match (common, notify, device_cfg) {
+            (Some(c), Some(n), Some(d)) => (c, n, d),
+            _ => {
+                serial_write("FerrumOS: virtio-net config regions missing\n");
+                return None;
+            }
+        };
+        if !identity_map_mmio(common)
+            || !identity_map_mmio(notify_base)
+            || !identity_map_mmio(device_cfg)
+        {
+            serial_write("FerrumOS: virtio-net MMIO mapping failed\n");
+            return None;
+        }
+        serial_write("FerrumOS: virtio-net MMIO identity mapped OK\n");
+
+        // Reset, then ACKNOWLEDGE + DRIVER.
+        mmio_write::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS, 0);
+        let mut spins = 0u64;
+        while mmio_read::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS) != 0 {
+            spins += 1;
+            if spins > 1_000_000 {
+                serial_write("FerrumOS: virtio-net reset timeout\n");
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+        mmio_write::<u8>(
+            common + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
+        );
+
+        // Feature negotiation: require VIRTIO_F_VERSION_1 (bit 32);
+        // accept VIRTIO_NET_F_MAC (bit 5) and VIRTIO_NET_F_STATUS
+        // (bit 16) when offered, nothing else.
+        mmio_write::<u32>(common + VIRTIO_COMMON_DEVICE_FEATURE_SELECT, 0);
+        let features_low = mmio_read::<u32>(common + VIRTIO_COMMON_DEVICE_FEATURE);
+        mmio_write::<u32>(common + VIRTIO_COMMON_DEVICE_FEATURE_SELECT, 1);
+        let features_high = mmio_read::<u32>(common + VIRTIO_COMMON_DEVICE_FEATURE);
+        if features_high & 1 == 0 {
+            serial_write("FerrumOS: virtio-net VERSION_1 not offered\n");
+            mmio_write::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED);
+            return None;
+        }
+        let driver_low = features_low & ((1 << 5) | (1 << 16));
+        mmio_write::<u32>(common + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 0);
+        mmio_write::<u32>(common + VIRTIO_COMMON_DRIVER_FEATURE, driver_low);
+        mmio_write::<u32>(common + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 1);
+        mmio_write::<u32>(common + VIRTIO_COMMON_DRIVER_FEATURE, 1);
+        mmio_write::<u8>(
+            common + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
+        );
+        let status = mmio_read::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS);
+        if status & VIRTIO_STATUS_FEATURES_OK == 0 {
+            serial_write("FerrumOS: virtio-net FEATURES_OK rejected\n");
+            mmio_write::<u8>(common + VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED);
+            return None;
+        }
+
+        // Queue 0 is receive, queue 1 is transmit; both must exist.
+        let num_queues = mmio_read::<u16>(common + VIRTIO_COMMON_NUM_QUEUES);
+        if num_queues < 2 {
+            serial_write("FerrumOS: virtio-net queues missing\n");
+            return None;
+        }
+        let rx_notify = net_setup_queue(
+            common,
+            0,
+            core::ptr::addr_of_mut!(NET_RX_DESC) as u64,
+            core::ptr::addr_of_mut!(NET_RX_AVAIL) as u64,
+            core::ptr::addr_of_mut!(NET_RX_USED) as u64,
+            notify_base,
+            notify_multiplier,
+        )?;
+        let tx_notify = net_setup_queue(
+            common,
+            1,
+            core::ptr::addr_of_mut!(NET_TX_DESC) as u64,
+            core::ptr::addr_of_mut!(NET_TX_AVAIL) as u64,
+            core::ptr::addr_of_mut!(NET_TX_USED) as u64,
+            notify_base,
+            notify_multiplier,
+        )?;
+
+        // Post every receive buffer before DRIVER_OK, so a packet
+        // arriving the moment the link comes up has somewhere to land.
+        let rx_desc = core::ptr::addr_of_mut!(NET_RX_DESC.0) as *mut VirtqDesc;
+        let rx_buffers = core::ptr::addr_of_mut!(NET_RX_BUFFERS.0) as *mut u8;
+        for i in 0..NET_RX_BUFFER_COUNT {
+            rx_desc.add(i).write_volatile(VirtqDesc {
+                addr: rx_buffers.add(i * NET_BUFFER_SIZE) as u64,
+                len: NET_BUFFER_SIZE as u32,
+                flags: VIRTQ_DESC_F_WRITE,
+                next: 0,
+            });
+            core::ptr::addr_of_mut!(NET_RX_AVAIL.ring)
+                .cast::<u16>()
+                .add(i)
+                .write_volatile(i as u16);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::ptr::addr_of_mut!(NET_RX_AVAIL.idx)
+            .write_volatile(NET_RX_BUFFER_COUNT as u16);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+        // Device is live; tell it the receive buffers are waiting.
+        mmio_write::<u8>(
+            common + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK,
+        );
+        mmio_write::<u16>(rx_notify, 0);
+
+        // The MAC is the first device-config field; link status
+        // (bit 0 = up) follows it when VIRTIO_NET_F_STATUS was taken.
+        let mut mac = [0u8; 6];
+        for (i, byte) in mac.iter_mut().enumerate() {
+            *byte = mmio_read::<u8>(device_cfg + i as u64);
+        }
+        serial_write("FerrumOS: virtio-net MAC ");
+        for (i, byte) in mac.iter().enumerate() {
+            if i > 0 {
+                serial_write(":");
+            }
+            serial_write_hex_byte(*byte);
+        }
+        if mac == [0; 6] || mac == [0xFF; 6] {
+            serial_write(" invalid\n");
+            return None;
+        }
+        serial_write(" OK\n");
+        if driver_low & (1 << 16) != 0 {
+            let link_status = mmio_read::<u16>(device_cfg + 6);
+            if link_status & 1 == 0 {
+                serial_write("FerrumOS: virtio-net link down\n");
+                return None;
+            }
+            serial_write("FerrumOS: virtio-net link up OK\n");
+        }
+
+        Some(VirtioNet {
+            rx_notify,
+            tx_notify,
+            mac,
+            rx_avail_idx: NET_RX_BUFFER_COUNT as u16,
+            rx_used_idx: 0,
+            tx_avail_idx: 0,
+            tx_used_idx: 0,
+        })
+    }
+}
+
+impl VirtioNet {
+    /// Transmit one Ethernet frame and poll for completion. The
+    /// 12-byte virtio-net header in front of the frame is all zero:
+    /// no checksum or segmentation offload is requested.
+    fn send(&mut self, frame: &[u8]) -> bool {
+        if frame.len() + NET_HEADER_SIZE > NET_BUFFER_SIZE {
+            return false;
+        }
+        // SAFETY: the descriptor points only at the NET_TX_BUFFER
+        // static, the queue was enabled in virtio_net_init, and
+        // frames are sent one at a time from this single thread, so
+        // the device never sees a half-built buffer: the avail index
+        // is published last, after a fence, then the notify register
+        // is written.
+        unsafe {
+            let buffer = core::ptr::addr_of_mut!(NET_TX_BUFFER.0) as *mut u8;
+            for i in 0..NET_HEADER_SIZE {
+                buffer.add(i).write_volatile(0);
+            }
+            for (i, byte) in frame.iter().enumerate() {
+                buffer.add(NET_HEADER_SIZE + i).write_volatile(*byte);
+            }
+            let desc = core::ptr::addr_of_mut!(NET_TX_DESC.0) as *mut VirtqDesc;
+            desc.write_volatile(VirtqDesc {
+                addr: buffer as u64,
+                len: (NET_HEADER_SIZE + frame.len()) as u32,
+                flags: 0,
+                next: 0,
+            });
+            let slot = (self.tx_avail_idx as usize) % NET_VQ_SIZE;
+            core::ptr::addr_of_mut!(NET_TX_AVAIL.ring)
+                .cast::<u16>()
+                .add(slot)
+                .write_volatile(0);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            self.tx_avail_idx = self.tx_avail_idx.wrapping_add(1);
+            core::ptr::addr_of_mut!(NET_TX_AVAIL.idx).write_volatile(self.tx_avail_idx);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            mmio_write::<u16>(self.tx_notify, 1);
+
+            let mut spins = 0u64;
+            loop {
+                let used_idx = core::ptr::addr_of!(NET_TX_USED.idx).read_volatile();
+                if used_idx != self.tx_used_idx {
+                    let elem = core::ptr::addr_of!(NET_TX_USED.ring)
+                        .cast::<VirtqUsedElem>()
+                        .add((self.tx_used_idx as usize) % NET_VQ_SIZE)
+                        .read_volatile();
+                    self.tx_used_idx = self.tx_used_idx.wrapping_add(1);
+                    if elem.id != 0 {
+                        serial_write("FerrumOS: virtio-net tx used id mismatch\n");
+                        return false;
+                    }
+                    return true;
+                }
+                spins += 1;
+                if spins > 50_000_000 {
+                    serial_write("FerrumOS: virtio-net tx timeout\n");
+                    return false;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    /// Wait for one received Ethernet frame, copy it into `out`
+    /// (without the virtio-net header) and return its length. The
+    /// consumed receive buffer is posted straight back to the device.
+    fn recv(&mut self, out: &mut [u8]) -> Option<usize> {
+        // SAFETY: the used ring and receive buffers are FerrumOS
+        // statics the device DMAs into; a buffer is only read after
+        // the device publishes it in the used ring, and it is handed
+        // back through the avail ring only after its contents have
+        // been copied out.
+        unsafe {
+            let mut spins = 0u64;
+            loop {
+                let used_idx = core::ptr::addr_of!(NET_RX_USED.idx).read_volatile();
+                if used_idx != self.rx_used_idx {
+                    let elem = core::ptr::addr_of!(NET_RX_USED.ring)
+                        .cast::<VirtqUsedElem>()
+                        .add((self.rx_used_idx as usize) % NET_VQ_SIZE)
+                        .read_volatile();
+                    self.rx_used_idx = self.rx_used_idx.wrapping_add(1);
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                    let buffer_index = elem.id as usize;
+                    let total = elem.len as usize;
+                    let mut frame_len = None;
+                    if buffer_index < NET_RX_BUFFER_COUNT
+                        && total > NET_HEADER_SIZE
+                        && total <= NET_BUFFER_SIZE
+                    {
+                        let buffer = (core::ptr::addr_of!(NET_RX_BUFFERS.0) as *const u8)
+                            .add(buffer_index * NET_BUFFER_SIZE + NET_HEADER_SIZE);
+                        let len = core::cmp::min(total - NET_HEADER_SIZE, out.len());
+                        for (i, byte) in out.iter_mut().take(len).enumerate() {
+                            *byte = buffer.add(i).read_volatile();
+                        }
+                        frame_len = Some(len);
+                    }
+                    // Repost the buffer, valid packet or not, so the
+                    // device always has somewhere to put the next one.
+                    if buffer_index < NET_RX_BUFFER_COUNT {
+                        let slot = (self.rx_avail_idx as usize) % NET_VQ_SIZE;
+                        core::ptr::addr_of_mut!(NET_RX_AVAIL.ring)
+                            .cast::<u16>()
+                            .add(slot)
+                            .write_volatile(buffer_index as u16);
+                        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                        self.rx_avail_idx = self.rx_avail_idx.wrapping_add(1);
+                        core::ptr::addr_of_mut!(NET_RX_AVAIL.idx)
+                            .write_volatile(self.rx_avail_idx);
+                        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                        mmio_write::<u16>(self.rx_notify, 0);
+                    }
+                    return frame_len;
+                }
+                spins += 1;
+                if spins > 200_000_000 {
+                    serial_write("FerrumOS: virtio-net rx timeout\n");
+                    return None;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Unit-017 check: ARP for the gateway, then ICMP echo to it. Both
+/// replies come from the real network stack on the other side of the
+/// NIC, so a pass means packets genuinely left and arrived.
+fn virtio_net_check() -> bool {
+    let mut net = match virtio_net_init() {
+        Some(net) => net,
+        None => return false,
+    };
+
+    // ARP request (RFC 826): broadcast "who has 10.0.2.2?".
+    let mut arp = [0u8; 42];
+    arp[0..6].copy_from_slice(&[0xFF; 6]);
+    arp[6..12].copy_from_slice(&net.mac);
+    arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    arp[14..16].copy_from_slice(&1u16.to_be_bytes()); // Ethernet.
+    arp[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); // IPv4.
+    arp[18] = 6; // MAC length.
+    arp[19] = 4; // IPv4 length.
+    arp[20..22].copy_from_slice(&1u16.to_be_bytes()); // Request.
+    arp[22..28].copy_from_slice(&net.mac);
+    arp[28..32].copy_from_slice(&NET_GUEST_IP);
+    // Target MAC unknown: zeros. Target IP is the gateway.
+    arp[38..42].copy_from_slice(&NET_GATEWAY_IP);
+    if !net.send(&arp) {
+        serial_write("FerrumOS: virtio-net ARP request send failed\n");
+        return false;
+    }
+    serial_write("FerrumOS: virtio-net ARP request sent OK\n");
+
+    // Wait for the ARP reply; ignore anything else on the wire.
+    let mut gateway_mac: Option<[u8; 6]> = None;
+    let mut frame = [0u8; 1514];
+    for _ in 0..8 {
+        let len = match net.recv(&mut frame) {
+            Some(len) => len,
+            None => return false,
+        };
+        if len >= 42
+            && frame[0..6] == net.mac
+            && frame[12..14] == 0x0806u16.to_be_bytes()
+            && frame[20..22] == 2u16.to_be_bytes()
+            && frame[28..32] == NET_GATEWAY_IP
+            && frame[32..38] == net.mac
+            && frame[38..42] == NET_GUEST_IP
+        {
+            let mut mac = [0u8; 6];
+            mac.copy_from_slice(&frame[22..28]);
+            if mac != [0; 6] {
+                gateway_mac = Some(mac);
+                break;
+            }
+        }
+    }
+    let gateway_mac = match gateway_mac {
+        Some(mac) => mac,
+        None => {
+            serial_write("FerrumOS: virtio-net ARP reply not seen\n");
+            return false;
+        }
+    };
+    serial_write("FerrumOS: virtio-net ARP reply 10.0.2.2 OK\n");
+
+    // ICMP echo request (RFC 792) to the gateway, over IPv4.
+    let payload = b"FerrumOS ping";
+    let icmp_len = 8 + payload.len();
+    let ip_len = 20 + icmp_len;
+    let mut echo = [0u8; 14 + 20 + 8 + 13];
+    echo[0..6].copy_from_slice(&gateway_mac);
+    echo[6..12].copy_from_slice(&net.mac);
+    echo[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = 14;
+    echo[ip] = 0x45;
+    echo[ip + 2..ip + 4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+    echo[ip + 4..ip + 6].copy_from_slice(&0x4645u16.to_be_bytes());
+    echo[ip + 8] = 64; // TTL.
+    echo[ip + 9] = 1; // Protocol ICMP.
+    echo[ip + 12..ip + 16].copy_from_slice(&NET_GUEST_IP);
+    echo[ip + 16..ip + 20].copy_from_slice(&NET_GATEWAY_IP);
+    let ip_checksum = internet_checksum(&echo[ip..ip + 20]);
+    echo[ip + 10..ip + 12].copy_from_slice(&ip_checksum.to_be_bytes());
+    let icmp = ip + 20;
+    echo[icmp] = 8; // Echo request.
+    echo[icmp + 4..icmp + 6].copy_from_slice(&0x4645u16.to_be_bytes());
+    echo[icmp + 6..icmp + 8].copy_from_slice(&1u16.to_be_bytes());
+    echo[icmp + 8..icmp + 8 + payload.len()].copy_from_slice(payload);
+    let icmp_checksum = internet_checksum(&echo[icmp..icmp + icmp_len]);
+    echo[icmp + 2..icmp + 4].copy_from_slice(&icmp_checksum.to_be_bytes());
+    if !net.send(&echo) {
+        serial_write("FerrumOS: virtio-net ICMP echo send failed\n");
+        return false;
+    }
+    serial_write("FerrumOS: virtio-net ICMP echo request sent OK\n");
+
+    // Wait for the echo reply: same id, sequence and payload, valid
+    // IP and ICMP checksums, addressed back to us from the gateway.
+    for _ in 0..8 {
+        let len = match net.recv(&mut frame) {
+            Some(len) => len,
+            None => return false,
+        };
+        if len >= 14 + ip_len
+            && frame[0..6] == net.mac
+            && frame[12..14] == 0x0800u16.to_be_bytes()
+            && frame[ip] == 0x45
+            && frame[ip + 9] == 1
+            && frame[ip + 12..ip + 16] == NET_GATEWAY_IP
+            && frame[ip + 16..ip + 20] == NET_GUEST_IP
+            && internet_checksum(&frame[ip..ip + 20]) == 0
+            && frame[icmp] == 0
+            && frame[icmp + 1] == 0
+            && frame[icmp + 4..icmp + 6] == 0x4645u16.to_be_bytes()
+            && frame[icmp + 6..icmp + 8] == 1u16.to_be_bytes()
+            && &frame[icmp + 8..icmp + 8 + payload.len()] == payload
+            && internet_checksum(&frame[icmp..icmp + icmp_len]) == 0
+        {
+            serial_write("FerrumOS: virtio-net ICMP echo reply OK\n");
+            serial_write("FerrumOS: unit-017 verified\n");
+            return true;
+        }
+    }
+    serial_write("FerrumOS: virtio-net ICMP echo reply not seen\n");
+    false
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -2887,6 +3533,10 @@ pub extern "efiapi" fn efi_main(
         }
     };
     if !diskfs_check(&mut disk) {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !virtio_net_check() {
         debug_exit(0x11);
         halt_loop()
     }
