@@ -4,7 +4,6 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-014 — preemptive scheduler: timer IRQ switches tasks
 - unit-015 — disk driver (virtio-blk): read and write disk sectors
 - unit-016 — disk filesystem: files persist on disk across reboot
 - unit-017 — NIC driver (virtio-net): real packets leave and arrive
@@ -31,6 +30,7 @@ STATUS: IN PROGRESS
 | unit-011 PS/2 keyboard IRQ driver | 0d7320f | G1-G5 |
 | unit-012 heap allocator | 1ca1533 | G1-G5 |
 | unit-013 paging | 0a85a6a | G1-G5 |
+| unit-014 preemptive scheduler | ae24092 | G1-G5 |
 
 ## Parked
 
@@ -50,3 +50,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-011 done, G1-G5 pass, commit 0d7320f
 - 2026-12-20 unit-012 done, G1-G5 pass, commit 1ca1533
 - 2026-12-20 unit-013 done, G1-G5 pass, commit 0a85a6a
+- 2026-12-20 unit-014 done, G1-G5 pass, commit ae24092
