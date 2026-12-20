@@ -2,67 +2,80 @@
 
 STATUS: IN PROGRESS
 
-FerrumOS — Linux 7.3.10 converted to Rust, folder by folder, file by file.
-Exact copy of the Linux architecture tree: every folder and every file at
-its exact Linux relative path, written in Rust and verified.
-Reference: Linux 7.3.10 (96,006 files, 1.8 GB).
+FerrumOS — our own Rust OS following the Linux 7.3.10 folder
+architecture tree. We do not convert every Linux file. One folder is
+the target at a time: read all its files, understand what it does,
+then write our own Rust code for it, joined so the kernel boots.
+Reference: Linux 7.3.10 (6,469 folders, 96,006 files).
 Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 ## Rules
 
-- Read the Linux file first, then convert it to Rust at the exact same path.
-- One folder at a time, one file at a time. No shortcuts, no single file.
-- Every file verified before it is called done: build, clippy, QEMU test.
-- One unit = one commit. Commit and push after every unit.
-- Update this file after every unit: move it to Done with the commit hash.
+- Follow the folder architecture tree, subfolders inside subfolders,
+  exactly as Linux has them.
+- One folder at a time, in boot order. Read all its files first.
+- Write our own Rust. Never copy or convert file by file.
+- A folder is done only when the whole kernel builds and boots in QEMU
+  showing that folder's work. Verify 2-3 times.
+- Commit and push after every folder. Report every commit.
+- Tick the folder in the tree below and record it in Done with the hash.
+- Folders we do not need are skipped with the reason written.
 - Never call incomplete work done. Admit mistakes first.
 
 ## Next
 
-- arch/x86/boot/ — boot code, the first folder. Computer on, FerrumOS wakes.
+- arch/x86/boot/ — boot folder, the first target. Computer on, FerrumOS wakes.
 
 ## Order of work
 
-| order | folder | files in Linux 7.3.10 | what it is |
-|---|---|---|---|
-| 1 | arch/x86/boot/ | part of arch/ | boot, first code that runs |
-| 2 | arch/x86/kernel/ | part of arch/ | CPU core, interrupts, IDT, timer |
-| 3 | init/ | 17 | start_kernel, joins everything |
-| 4 | kernel/ | 746 | scheduler, process, signals |
-| 5 | mm/ | 206 | memory management |
-| 6 | fs/ | 2,354 | filesystems |
-| 7 | drivers/ | 37,991 | hardware drivers, one by one |
-| 8 | net/ | 1,907 | network stack |
-| 9 | arch/ (rest) | 18,683 total | other CPU architectures |
-| 10 | include/ | 6,730 | header files |
-| 11 | lib/ | 914 | library code |
-| 12 | block/ | 103 | block layer |
-| 13 | crypto/ | 184 | cryptography |
-| 14 | security/ | 314 | security |
-| 15 | sound/ | 2,996 | sound |
-| 16 | ipc/ | 13 | inter-process communication |
-| 17 | io_uring/ | 89 | io_uring |
-| 18 | certs/ | 12 | certificates |
-| 19 | virt/ | 21 | virtualization |
-| 20 | usr/ | 23 | initramfs |
-| 21 | rust/ | 596 | Rust code already in Linux |
-| 22 | scripts/ | 707 | build scripts |
-| 23 | tools/ | 9,628 | tools |
-| 24 | samples/ | 293 | sample code |
-| 25 | Documentation/ | 11,439 | documentation |
-| 26 | LICENSES/ | 23 | licenses |
+| order | folder | what it is |
+|---|---|---|
+| 1 | arch/x86/boot/ | boot, first code that runs |
+| 2 | arch/x86/kernel/ | CPU core, interrupts, IDT, timer |
+| 3 | init/ | start_kernel, joins everything |
+| 4 | kernel/ | scheduler, process, signals |
+| 5 | mm/ | memory management |
+| 6 | fs/ | filesystems |
+| 7 | drivers/ | hardware drivers we actually need |
+| 8 | net/ | network stack |
+| 9 | lib/ | library code |
+| 10 | block/ | block layer |
+| 11 | crypto/ | cryptography |
+| 12 | security/ | security |
+| 13 | sound/ | sound |
+| 14 | ipc/ | inter-process communication |
+| 15 | io_uring/ | io_uring |
+| 16 | certs/ | certificates |
+| 17 | virt/ | virtualization |
+| 18 | usr/ | initramfs |
+| 19 | include/ | shared definitions |
+| 20 | rust/ | Rust support code |
 
-Total: 96,006 files.
+Skipped with reason: Documentation/ (docs, not OS code), tools/
+(host tools, not kernel), samples/ (examples), scripts/ (build scripts,
+ours live outside the repo), LICENSES/ (license texts), arch/ other
+CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 
 ## Done
 
-| unit | commit | gates |
+| folder | commit | gates |
 |---|---|---|
 
 ## Parked
 
-| unit | reason | what would unblock it |
+| folder | reason | what would unblock it |
 |---|---|---|
+
+## Skipped
+
+| folder | reason |
+|---|---|
+| Documentation/ | documentation, not OS code |
+| tools/ | host tools, not kernel |
+| samples/ | example code |
+| scripts/ | build scripts; ours live outside the repo |
+| LICENSES/ | license texts |
+| arch/ (other CPUs) | we build x86_64 only |
 
 ## Needs decision
 
@@ -71,8 +84,8 @@ Total: 96,006 files.
 ## Log
 
 - 2026-12-20 branch exact-linux-tree created, all old files deleted (2a05100), fresh start
-- 2026-12-20 PROGRESS.md created for the folder-by-folder conversion
 - 2026-12-20 rewritten files deleted at user order; only AGENTS.md and PROGRESS.md remain
+- 2026-12-20 approach corrected at user order: folder tree only, no file-by-file conversion; folder target, read all files, write our own Rust, boot-verified
 
 ## Folder architecture tree (Linux 7.3.10)
 
