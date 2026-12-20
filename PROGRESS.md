@@ -33,8 +33,8 @@ Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 ## Next
 
-- kernel/ — scheduler, process, signals. New top-level folder: needs
-  the user's yes before starting.
+- kernel/ — scheduler, process, signals. User approved starting
+  kernel/ on 2026-12-20 (fix the mistake and keep working).
 
 ## Order of work
 
