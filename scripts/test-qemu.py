@@ -198,6 +198,10 @@ EXPECTED = [
     "FerrumOS: signalfd descriptor poll OK",
     "FerrumOS: signalfd ring3 signals OK",
     "unit-031 verified",
+    "FerrumOS: inotify create watch OK",
+    "FerrumOS: inotify events overflow OK",
+    "FerrumOS: inotify ring3 filesystem OK",
+    "unit-032 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
