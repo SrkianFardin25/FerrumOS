@@ -189,6 +189,11 @@ EXPECTED = [
     "FerrumOS: eventfd poll epoll OK",
     "FerrumOS: eventfd ring3 blocking OK",
     "unit-029 verified",
+    "FerrumOS: timerfd create settime gettime OK",
+    "FerrumOS: timerfd expiration periodic abstime OK",
+    "FerrumOS: timerfd poll epoll OK",
+    "FerrumOS: timerfd ring3 blocking OK",
+    "unit-030 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
