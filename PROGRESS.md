@@ -4,7 +4,6 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-009 — ExitBootServices + own IDT: FerrumOS leaves UEFI boot services and handles a breakpoint interrupt with its own interrupt table
 - unit-010 — PIT timer IRQ driver: hardware timer interrupts counted by FerrumOS
 - unit-011 — PS/2 keyboard IRQ driver: key presses arrive as interrupts, no UEFI input
 - unit-012 — heap allocator: GlobalAlloc over a FerrumOS-managed heap
@@ -31,6 +30,7 @@ STATUS: IN PROGRESS
 | unit-006 shell + tools | 450195d | G1-G5 |
 | unit-007 network stack core | 87856f9 | G1-G5 |
 | unit-008 desktop on framebuffer | 810f75c | G1-G5 |
+| unit-009 ExitBootServices + own IDT | 1246537 | G1-G5 |
 
 ## Parked
 
@@ -45,3 +45,4 @@ STATUS: IN PROGRESS
 
 - 2026-12-20 unit-000..unit-008 done, each verified twice in QEMU and pushed
 - 2026-12-20 AGENTS.md contract and this PROGRESS.md adopted; loop follows them
+- 2026-12-20 unit-009 done, G1-G5 pass, commit 1246537
