@@ -4,7 +4,6 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-016 — disk filesystem: files persist on disk across reboot
 - unit-017 — NIC driver (virtio-net): real packets leave and arrive
 - unit-018 — TCP stack: connection, data, close
 - unit-019 — window manager + apps: movable windows, first apps
@@ -31,6 +30,7 @@ STATUS: IN PROGRESS
 | unit-013 paging | 0a85a6a | G1-G5 |
 | unit-014 preemptive scheduler | ae24092 | G1-G5 |
 | unit-015 disk driver (virtio-blk) | f364c1e | G1-G5 |
+| unit-016 disk filesystem | baecc20 | G1-G5 |
 
 ## Parked
 
@@ -52,3 +52,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-013 done, G1-G5 pass, commit 0a85a6a
 - 2026-12-20 unit-014 done, G1-G5 pass, commit ae24092
 - 2026-12-20 unit-015 done, G1-G5 pass, commit f364c1e
+- 2026-12-20 unit-016 done, G1-G5 pass, commit baecc20
