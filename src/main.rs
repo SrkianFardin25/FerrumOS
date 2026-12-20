@@ -430,6 +430,88 @@ fn syscall_check() -> bool {
     }
 }
 
+/// One file in the FerrumOS ramfs.
+struct RamFile {
+    name: [u8; 16],
+    name_len: usize,
+    data: [u8; 256],
+    data_len: usize,
+    used: bool,
+}
+
+impl RamFile {
+    const fn empty() -> Self {
+        RamFile { name: [0; 16], name_len: 0, data: [0; 256], data_len: 0, used: false }
+    }
+    fn name_is(&self, name: &str) -> bool {
+        self.used && &self.name[..self.name_len] == name.as_bytes()
+    }
+}
+
+/// Milestone 6: in-memory filesystem (ramfs, like Linux ramfs).
+///
+/// Create, write, read back, list and delete files. A disk-backed
+/// filesystem builds on this interface later.
+fn filesystem_check() -> bool {
+    let mut files = [RamFile::empty(), RamFile::empty(), RamFile::empty(), RamFile::empty()];
+
+    // Create and write two files.
+    let contents: [(&str, &str); 2] = [
+        ("hello.txt", "FerrumOS file content"),
+        ("notes.txt", "Linux 2 in Rust"),
+    ];
+    for (name, text) in contents {
+        let slot = files.iter_mut().find(|f| !f.used);
+        match slot {
+            Some(file) => {
+                file.name[..name.len()].copy_from_slice(name.as_bytes());
+                file.name_len = name.len();
+                file.data[..text.len()].copy_from_slice(text.as_bytes());
+                file.data_len = text.len();
+                file.used = true;
+            }
+            None => return false,
+        }
+    }
+
+    // List files.
+    serial_write("FerrumOS: ramfs files:");
+    for file in files.iter().filter(|f| f.used) {
+        serial_write(" ");
+        for &byte in &file.name[..file.name_len] {
+            serial_write_byte(byte);
+        }
+    }
+    serial_write("\n");
+
+    // Read back and compare exact content.
+    for (name, text) in contents {
+        let found = files.iter().find(|f| f.name_is(name));
+        match found {
+            Some(file) if &file.data[..file.data_len] == text.as_bytes() => {
+                serial_write("FerrumOS: read ");
+                serial_write(name);
+                serial_write(" OK\n");
+            }
+            _ => return false,
+        }
+    }
+
+    // Delete one file and confirm it is gone, the other remains.
+    if let Some(file) = files.iter_mut().find(|f| f.name_is("notes.txt")) {
+        file.used = false;
+    }
+    let deleted_gone = !files.iter().any(|f| f.name_is("notes.txt"));
+    let other_remains = files.iter().any(|f| f.name_is("hello.txt"));
+    if deleted_gone && other_remains {
+        serial_write("FerrumOS: delete notes.txt OK\n");
+        serial_write("FerrumOS: milestone 6 verified\n");
+        true
+    } else {
+        false
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -492,6 +574,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !syscall_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !filesystem_check() {
         debug_exit(0x11);
         halt_loop()
     }

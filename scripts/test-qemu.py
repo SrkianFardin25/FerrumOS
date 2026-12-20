@@ -38,6 +38,10 @@ EXPECTED = [
     "Hello from user program via syscall",
     "FerrumOS: user program exit code 0",
     "milestone 5 verified",
+    "FerrumOS: ramfs files: hello.txt notes.txt",
+    "FerrumOS: read hello.txt OK",
+    "FerrumOS: delete notes.txt OK",
+    "milestone 6 verified",
 ]
 
 
