@@ -7,6 +7,8 @@
 #![no_main]
 
 mod compressed;
+#[path = "../kernel/mod.rs"]
+mod kernel;
 mod startup;
 
 use core::panic::PanicInfo;
@@ -26,14 +28,19 @@ fn debug_exit(success: bool) {
 }
 
 #[no_mangle]
-pub extern "efiapi" fn efi_main(_image: usize, _system_table: usize) -> usize {
+pub extern "efiapi" fn efi_main(_image: usize, system_table: usize) -> usize {
     serial_write("FerrumOS boot: arch/x86/boot/\r\n");
     serial_write(compressed::stage());
     serial_write("\r\n");
     serial_write(startup::stage());
     serial_write("\r\n");
-    serial_write("FerrumOS boot OK\r\n");
-    debug_exit(true);
+    if kernel::init(serial_write, system_table) {
+        serial_write("FerrumOS boot OK\r\n");
+        debug_exit(true);
+    } else {
+        serial_write("FerrumOS boot FAIL\r\n");
+        debug_exit(false);
+    }
     loop {
         core::hint::spin_loop();
     }
