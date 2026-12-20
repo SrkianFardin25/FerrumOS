@@ -1,5 +1,11 @@
 # FerrumOS progress
 
+> **Paused.** This project is paused by the owner's decision on 2026-12-20, with no further work
+> scheduled. Next step when it resumes: the exception return path. The kernel still runs on the
+> code selector the firmware gave it (0x38), which is not an entry in our own GDT, so an `iretq`
+> back to it cannot load a valid descriptor; reload CS to our own selector and retest a handler
+> that resumes the interrupted code.
+
 Status of the real work, kept honest: a line is only here once a script in this repository
 proves it. Anything not yet proven says so.
 
