@@ -63,6 +63,11 @@ EXPECTED = [
     "FerrumOS: heap free-list reuse OK",
     "FerrumOS: heap oversized alloc null OK",
     "unit-012 verified",
+    "FerrumOS: paging own page tables loaded",
+    "FerrumOS: paging identity map OK",
+    "FerrumOS: paging alias mapping OK",
+    "FerrumOS: paging page fault CR2 OK",
+    "unit-013 verified",
 ]
 
 

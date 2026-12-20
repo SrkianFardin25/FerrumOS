@@ -1373,6 +1373,187 @@ fn heap_check() -> bool {
     true
 }
 
+/// Unit-013: paging — FerrumOS builds and loads its own page tables.
+///
+/// A four-level x86-64 table identity-maps the first 4 GiB with
+/// 2 MiB huge pages (kernel, stack, heap, IDT and firmware memory
+/// keep working at the same addresses), and one extra 4 KiB mapping
+/// aliases a test frame at a high virtual address. Loading CR3 with
+/// FerrumOS's own PML4 replaces the firmware tables. Reference
+/// behaviour, as in Linux: a write through the alias is visible at
+/// the physical frame, and touching an unmapped address raises a
+/// page fault (vector 14) with CR2 holding the faulting address.
+const PAGE_PRESENT: u64 = 1 << 0;
+const PAGE_WRITABLE: u64 = 1 << 1;
+const PAGE_HUGE: u64 = 1 << 7;
+const ALIAS_VIRT: u64 = 0x0000_0100_0000_0000; // PML4 index 2
+const UNMAPPED_VIRT: u64 = 0x0000_0200_0000_0000; // PML4 index 4
+
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct PageTable {
+    entries: [u64; 512],
+}
+
+impl PageTable {
+    const EMPTY: Self = PageTable { entries: [0; 512] };
+}
+
+static mut PML4: PageTable = PageTable::EMPTY;
+static mut IDENTITY_PDPT: PageTable = PageTable::EMPTY;
+static mut IDENTITY_PDS: [PageTable; 4] = [PageTable::EMPTY; 4];
+static mut ALIAS_PDPT: PageTable = PageTable::EMPTY;
+static mut ALIAS_PD: PageTable = PageTable::EMPTY;
+static mut ALIAS_PT: PageTable = PageTable::EMPTY;
+
+#[repr(align(4096))]
+struct TestFrame([u8; 4096]);
+
+static mut PAGING_TEST_FRAME: TestFrame = TestFrame([0; 4096]);
+
+core::arch::global_asm!(
+    ".global ferrum_page_fault_handler",
+    "ferrum_page_fault_handler:",
+    "push rax",
+    "mov rax, cr2",
+    "mov qword ptr [rip + ferrum_fault_cr2], rax",
+    "inc dword ptr [rip + ferrum_fault_count]",
+    "mov rax, qword ptr [rip + ferrum_fault_recovery]",
+    "mov qword ptr [rsp + 16], rax",
+    "pop rax",
+    "add rsp, 8",
+    "iretq",
+    ".global ferrum_fault_recovery",
+    "ferrum_fault_recovery: .quad 0",
+    ".global ferrum_fault_cr2",
+    "ferrum_fault_cr2: .quad 0",
+    ".global ferrum_fault_count",
+    "ferrum_fault_count: .long 0",
+);
+
+extern "C" {
+    fn ferrum_page_fault_handler();
+    static ferrum_fault_recovery: u64;
+    static ferrum_fault_cr2: u64;
+    static ferrum_fault_count: u32;
+}
+
+/// Unit-013 check: build tables, load CR3, verify identity mapping,
+/// alias mapping, heap still working, and a handled page fault.
+fn paging_check() -> bool {
+    // SAFETY: interrupts are off; the tables below identity-map all
+    // memory the kernel uses before CR3 is loaded, entries are
+    // present/writable and executable (NX bit clear), and the alias
+    // and fault probes only touch FerrumOS's own test frame / an
+    // intentionally unmapped address with a handler installed.
+    unsafe {
+        let pml4 = core::ptr::addr_of_mut!(PML4.entries) as *mut u64;
+        let pdpt = core::ptr::addr_of_mut!(IDENTITY_PDPT.entries) as *mut u64;
+        let pds_base = core::ptr::addr_of_mut!(IDENTITY_PDS) as *mut u64;
+        for i in 0..4usize {
+            let pd = pds_base.add(i * 512);
+            for j in 0..512usize {
+                let phys = ((i * 512 + j) as u64) * 2 * 1024 * 1024;
+                pd.add(j)
+                    .write_volatile(phys | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE);
+            }
+            pdpt.add(i)
+                .write_volatile(pd as u64 | PAGE_PRESENT | PAGE_WRITABLE);
+        }
+        pml4.write_volatile(pdpt as u64 | PAGE_PRESENT | PAGE_WRITABLE);
+
+        // Alias mapping: ALIAS_VIRT -> PAGING_TEST_FRAME (4 KiB page).
+        let frame = core::ptr::addr_of_mut!(PAGING_TEST_FRAME.0) as *mut u8;
+        let alias_pdpt = core::ptr::addr_of_mut!(ALIAS_PDPT.entries) as *mut u64;
+        let alias_pd = core::ptr::addr_of_mut!(ALIAS_PD.entries) as *mut u64;
+        let alias_pt = core::ptr::addr_of_mut!(ALIAS_PT.entries) as *mut u64;
+        alias_pt.write_volatile(frame as u64 | PAGE_PRESENT | PAGE_WRITABLE);
+        alias_pd.write_volatile(alias_pt as u64 | PAGE_PRESENT | PAGE_WRITABLE);
+        alias_pdpt.write_volatile(alias_pd as u64 | PAGE_PRESENT | PAGE_WRITABLE);
+        pml4.add(2)
+            .write_volatile(alias_pdpt as u64 | PAGE_PRESENT | PAGE_WRITABLE);
+
+        // Differential walk before loading: entries must decode to
+        // the expected physical addresses and flags.
+        let identity_entry = core::ptr::addr_of_mut!(IDENTITY_PDS[0].entries)
+            .cast::<u64>()
+            .read_volatile();
+        if identity_entry != (PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE)
+            || alias_pt.read_volatile() & !0xFFF != frame as u64
+            || pml4.add(4).read_volatile() != 0
+        {
+            serial_write("FerrumOS: paging table walk mismatch\n");
+            return false;
+        }
+
+        // Install the page-fault handler before switching tables.
+        let cs: u16;
+        asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+        IDT[14].set(ferrum_page_fault_handler as *const () as usize as u64, cs);
+
+        // Load FerrumOS's own PML4 into CR3 (identity-mapped, so the
+        // virtual address is the physical address).
+        asm!("mov cr3, {}", in(reg) pml4 as u64, options(nostack));
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        if cr3 & !0xFFF != pml4 as u64 {
+            serial_write("FerrumOS: paging CR3 mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: paging own page tables loaded, CR3 ");
+        serial_write_u64(cr3);
+        serial_write("\n");
+
+        // Identity mapping: frame, heap and stack work unchanged.
+        frame.write_volatile(0xA5);
+        let boxed = alloc::boxed::Box::new(0x0130_0130_0130_0130u64);
+        if frame.read_volatile() != 0xA5 || *boxed != 0x0130_0130_0130_0130 {
+            serial_write("FerrumOS: paging identity map failed\n");
+            return false;
+        }
+        drop(boxed);
+        serial_write("FerrumOS: paging identity map OK\n");
+
+        // Alias mapping: write via alias VA, read via identity, and
+        // the reverse; both name the same physical frame.
+        let alias = ALIAS_VIRT as *mut u64;
+        alias.write_volatile(0xFE44_0000_0000_0013);
+        if (frame as *const u64).read_volatile() != 0xFE44_0000_0000_0013 {
+            serial_write("FerrumOS: paging alias write not visible\n");
+            return false;
+        }
+        (frame as *mut u64).add(1).write_volatile(0x1234_5678_9ABC_DEF0);
+        if alias.add(1).read_volatile() != 0x1234_5678_9ABC_DEF0 {
+            serial_write("FerrumOS: paging alias read mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: paging alias mapping OK\n");
+
+        // Unmapped access must fault with CR2 = faulting address;
+        // the handler redirects return to the recovery label.
+        let recovery = core::ptr::addr_of!(ferrum_fault_recovery) as u64;
+        asm!(
+            "lea rax, [rip + 2f]",
+            "mov qword ptr [rdx], rax",
+            "mov rax, qword ptr [{addr}]",
+            "2:",
+            addr = in(reg) UNMAPPED_VIRT,
+            in("rdx") recovery,
+            out("rax") _,
+            options(nostack)
+        );
+        let fault_cr2 = core::ptr::addr_of!(ferrum_fault_cr2).read_volatile();
+        let fault_count = core::ptr::addr_of!(ferrum_fault_count).read_volatile();
+        if fault_count != 1 || fault_cr2 != UNMAPPED_VIRT {
+            serial_write("FerrumOS: paging page fault CR2 mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: paging page fault CR2 OK\n");
+        serial_write("FerrumOS: unit-013 verified\n");
+        true
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -1467,6 +1648,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !heap_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !paging_check() {
         debug_exit(0x11);
         halt_loop()
     }
