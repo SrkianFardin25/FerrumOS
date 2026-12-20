@@ -273,7 +273,7 @@ fn keyboard_and_timer(system_table: *mut EfiSystemTable) -> bool {
             }
             if index == 1 {
                 ticks += 1;
-                if ticks % 10 == 0 {
+                if ticks.is_multiple_of(10) {
                     serial_write("FerrumOS: timer tick ");
                     serial_write_u64(ticks);
                     serial_write("\n");
@@ -633,7 +633,7 @@ fn shell_check(system_table: *mut EfiSystemTable) -> bool {
                 }
                 len = 0;
                 serial_write("ferrum$ ");
-            } else if ch >= 32 && ch < 127 && len < line.len() {
+            } else if (32..127).contains(&ch) && len < line.len() {
                 line[len] = ch;
                 len += 1;
                 serial_write_byte(ch);
