@@ -1,0 +1,11 @@
+[package]
+name = "ferrumos"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ferrumos"
+path = "arch/x86/boot/main.rs"
+
+[profile.release]
+panic = "abort"
