@@ -158,6 +158,17 @@ EXPECTED = [
     "FerrumOS: pipe cloexec exec OK",
     "FerrumOS: pipe EMFILE recovery OK",
     "unit-025 verified",
+    "FerrumOS: poll select immediate OK",
+    "FerrumOS: poll select timeout OK",
+    "FerrumOS: readiness direct validation OK",
+    "FerrumOS: poll blocking wake OK",
+    "FerrumOS: select blocking wake OK",
+    "FerrumOS: poll signal EINTR restart OK",
+    "FerrumOS: ppoll sigmask EINTR OK",
+    "FerrumOS: pselect sigmask timeout OK",
+    "FerrumOS: poll full pipe OK",
+    "FerrumOS: readiness validation OK",
+    "unit-026 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
