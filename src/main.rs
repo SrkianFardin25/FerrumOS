@@ -1489,6 +1489,936 @@ fn syscall_abi_check() -> bool {
     true
 }
 
+/// Unit-021: coreutils in Rust — ls, cat, echo, cp, rm.
+///
+/// These are user programs in the GNU coreutils sense: they know
+/// nothing about kernel internals and reach the system only through
+/// the Linux-numbered syscall dispatch (unit-020), write to stdout
+/// (fd 1) and stderr (fd 2), and return GNU-style exit codes
+/// (0 success, 1 error, 2 for ls usage/access trouble). Output and
+/// diagnostics follow the GNU reference behaviour: one name per
+/// line when stdout is not a terminal, sorted directory listings,
+/// dotfiles hidden unless -a, and
+/// "prog: cannot ... 'path': <errno string>" error messages.
+const CU_PATH_MAX: usize = 128;
+const CU_FLAG_A: u64 = 1;
+const CU_FLAG_R: u64 = 2;
+const CU_FLAG_F: u64 = 4;
+
+/// Write all bytes to a descriptor; false on error.
+fn cu_write(fd: u64, bytes: &[u8]) -> bool {
+    let mut done = 0;
+    while done < bytes.len() {
+        let n = sys(SYS_WRITE, fd, bytes[done..].as_ptr() as u64, (bytes.len() - done) as u64);
+        if n <= 0 {
+            return false;
+        }
+        done += n as usize;
+    }
+    true
+}
+
+fn cu_out(bytes: &[u8]) -> bool {
+    cu_write(1, bytes)
+}
+
+fn cu_err(bytes: &[u8]) -> bool {
+    cu_write(2, bytes)
+}
+
+/// The strerror text for the errnos coreutils can meet.
+fn cu_strerror(errno: i64) -> &'static [u8] {
+    match errno {
+        ENOENT => b"No such file or directory",
+        EBADF => b"Bad file descriptor",
+        EFAULT => b"Bad address",
+        EBUSY => b"Device or resource busy",
+        EEXIST => b"File exists",
+        ENOTDIR => b"Not a directory",
+        EISDIR => b"Is a directory",
+        EINVAL => b"Invalid argument",
+        ENOSPC => b"No space left on device",
+        ENAMETOOLONG => b"File name too long",
+        ENOTEMPTY => b"Directory not empty",
+        _ => b"Unknown error",
+    }
+}
+
+/// "<prog>: <what> '<path>': <strerror>\n" on stderr, GNU style.
+fn cu_error_path(prog: &[u8], what: &[u8], path: &[u8], errno: i64) {
+    cu_err(prog);
+    cu_err(b": ");
+    cu_err(what);
+    cu_err(b" '");
+    cu_err(path);
+    cu_err(b"': ");
+    cu_err(cu_strerror(errno));
+    cu_err(b"\n");
+}
+
+/// "<prog>: <path>: <strerror>\n" on stderr (cat style, no quotes).
+fn cu_error_plain(prog: &[u8], path: &[u8], errno: i64) {
+    cu_err(prog);
+    cu_err(b": ");
+    cu_err(path);
+    cu_err(b": ");
+    cu_err(cu_strerror(errno));
+    cu_err(b"\n");
+}
+
+/// GNU invalid-option diagnostic.
+fn cu_invalid_option(prog: &[u8], flag: u8) {
+    cu_err(prog);
+    cu_err(b": invalid option -- '");
+    cu_err(&[flag]);
+    cu_err(b"'\nTry '");
+    cu_err(prog);
+    cu_err(b" --help' for more information.\n");
+}
+
+/// Copy a path argument into a NUL-terminated buffer for syscalls.
+/// None when it cannot fit.
+fn cu_cstr(path: &[u8], out: &mut [u8; CU_PATH_MAX]) -> Option<u64> {
+    if path.len() >= CU_PATH_MAX {
+        return None;
+    }
+    out[..path.len()].copy_from_slice(path);
+    out[path.len()] = 0;
+    Some(out.as_ptr() as u64)
+}
+
+/// The stat fields coreutils use.
+struct CuStat {
+    mode: u32,
+    ino: u64,
+}
+
+impl CuStat {
+    fn is_dir(&self) -> bool {
+        self.mode & 0o170000 == 0o040000
+    }
+    fn perm(&self) -> u32 {
+        self.mode & 0o7777
+    }
+}
+
+fn cu_parse_stat(buf: &[u8; 144]) -> CuStat {
+    CuStat {
+        ino: u64::from_le_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]),
+        mode: u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+    }
+}
+
+fn cu_stat(path: &[u8]) -> Result<CuStat, i64> {
+    let mut cpath = [0u8; CU_PATH_MAX];
+    let ptr = cu_cstr(path, &mut cpath).ok_or(ENAMETOOLONG)?;
+    let mut buf = [0u8; 144];
+    let rc = sys(SYS_STAT, ptr, buf.as_mut_ptr() as u64, 0);
+    if rc < 0 {
+        return Err(-rc);
+    }
+    Ok(cu_parse_stat(&buf))
+}
+
+fn cu_fstat(fd: u64) -> Result<CuStat, i64> {
+    let mut buf = [0u8; 144];
+    let rc = sys(SYS_FSTAT, fd, buf.as_mut_ptr() as u64, 0);
+    if rc < 0 {
+        return Err(-rc);
+    }
+    Ok(cu_parse_stat(&buf))
+}
+
+fn cu_open(path: &[u8], flags: u64, mode: u32) -> Result<u64, i64> {
+    let mut cpath = [0u8; CU_PATH_MAX];
+    let ptr = cu_cstr(path, &mut cpath).ok_or(ENAMETOOLONG)?;
+    let rc = sys(SYS_OPEN, ptr, flags, mode as u64);
+    if rc < 0 {
+        Err(-rc)
+    } else {
+        Ok(rc as u64)
+    }
+}
+
+fn cu_flag_bit(flag: u8) -> u64 {
+    match flag {
+        b'a' => CU_FLAG_A,
+        b'r' | b'R' => CU_FLAG_R,
+        b'f' => CU_FLAG_F,
+        _ => 0,
+    }
+}
+
+/// Split arguments into flags and operands, GNU style: "--" ends
+/// option parsing, single-dash groups combine. Err(flag) names the
+/// unknown option; Err(0) means too many operands.
+fn cu_parse<'a>(
+    args: &[&'a [u8]],
+    allowed: u64,
+    operands: &mut [&'a [u8]; 8],
+) -> Result<(u64, usize), u8> {
+    let mut flags = 0u64;
+    let mut count = 0usize;
+    let mut only_operands = false;
+    for &arg in args {
+        if !only_operands && arg == b"--" {
+            only_operands = true;
+            continue;
+        }
+        if !only_operands && arg.len() > 1 && arg[0] == b'-' {
+            for &flag in &arg[1..] {
+                let bit = cu_flag_bit(flag);
+                if bit == 0 || allowed & bit == 0 {
+                    return Err(flag);
+                }
+                flags |= bit;
+            }
+        } else {
+            if count >= operands.len() {
+                return Err(0);
+            }
+            operands[count] = arg;
+            count += 1;
+        }
+    }
+    Ok((flags, count))
+}
+
+/// Report a cu_parse failure the GNU way.
+fn cu_parse_error(prog: &[u8], flag: u8) {
+    if flag == 0 {
+        cu_err(prog);
+        cu_err(b": too many operands\n");
+    } else {
+        cu_invalid_option(prog, flag);
+    }
+}
+
+/// Read a directory's entry names through getdents64.
+fn cu_read_dir(
+    path: &[u8],
+    names: &mut [[u8; 64]; 18],
+    lens: &mut [usize; 18],
+) -> Result<usize, i64> {
+    let fd = cu_open(path, O_RDONLY | O_DIRECTORY, 0)?;
+    let mut count = 0usize;
+    loop {
+        let mut buf = [0u8; 512];
+        let n = sys(SYS_GETDENTS64, fd, buf.as_mut_ptr() as u64, 512);
+        if n < 0 {
+            sys(SYS_CLOSE, fd, 0, 0);
+            return Err(-n);
+        }
+        if n == 0 {
+            break;
+        }
+        let mut pos = 0usize;
+        while pos < n as usize {
+            let reclen = u16::from_le_bytes([buf[pos + 16], buf[pos + 17]]) as usize;
+            if reclen < 20 || pos + reclen > n as usize {
+                sys(SYS_CLOSE, fd, 0, 0);
+                return Err(EINVAL);
+            }
+            let raw = &buf[pos + 19..pos + reclen];
+            let name_len = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
+            if count < names.len() && name_len < 64 {
+                names[count][..name_len].copy_from_slice(&raw[..name_len]);
+                lens[count] = name_len;
+                count += 1;
+            }
+            pos += reclen;
+        }
+    }
+    sys(SYS_CLOSE, fd, 0, 0);
+    Ok(count)
+}
+
+/// Join a directory and a name into `out`, returning the length.
+fn cu_join(dir: &[u8], name: &[u8], out: &mut [u8; CU_PATH_MAX]) -> Option<usize> {
+    let sep = if dir == b"/" { 0 } else { 1 };
+    let total = dir.len() + sep + name.len();
+    if total >= CU_PATH_MAX {
+        return None;
+    }
+    out[..dir.len()].copy_from_slice(dir);
+    if sep == 1 {
+        out[dir.len()] = b'/';
+    }
+    out[dir.len() + sep..total].copy_from_slice(name);
+    Some(total)
+}
+
+/// The final component of a path, ignoring trailing slashes.
+fn cu_basename(path: &[u8]) -> &[u8] {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && path[start - 1] != b'/' {
+        start -= 1;
+    }
+    &path[start..end]
+}
+
+/// echo: print the arguments separated by single spaces. A leading
+/// -n suppresses the trailing newline, as in GNU echo.
+fn coreutil_echo(args: &[&[u8]]) -> i64 {
+    let mut start = 0;
+    let mut newline = true;
+    while start < args.len() && args[start] == b"-n" {
+        newline = false;
+        start += 1;
+    }
+    let mut ok = true;
+    for (i, arg) in args[start..].iter().enumerate() {
+        if i > 0 {
+            ok &= cu_out(b" ");
+        }
+        ok &= cu_out(arg);
+    }
+    if newline {
+        ok &= cu_out(b"\n");
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// Copy a descriptor to stdout in chunks.
+fn cu_cat_fd(fd: u64) -> bool {
+    loop {
+        let mut buf = [0u8; 256];
+        let n = sys(SYS_READ, fd, buf.as_mut_ptr() as u64, 256);
+        if n < 0 {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+        if !cu_out(&buf[..n as usize]) {
+            return false;
+        }
+    }
+}
+
+/// cat: concatenate files to stdout. With no operand, read stdin.
+/// A failing operand is reported and the rest still print; the
+/// exit code is 1 if any operand failed.
+fn coreutil_cat(args: &[&[u8]]) -> i64 {
+    let mut operands: [&[u8]; 8] = [b""; 8];
+    let (_, count) = match cu_parse(args, 0, &mut operands) {
+        Ok(parsed) => parsed,
+        Err(flag) => {
+            cu_parse_error(b"cat", flag);
+            return 1;
+        }
+    };
+    if count == 0 {
+        return if cu_cat_fd(0) { 0 } else { 1 };
+    }
+    let mut status = 0;
+    for &path in &operands[..count] {
+        match cu_open(path, O_RDONLY, 0) {
+            Err(errno) => {
+                cu_error_plain(b"cat", path, errno);
+                status = 1;
+            }
+            Ok(fd) => {
+                let is_dir = matches!(cu_fstat(fd), Ok(st) if st.is_dir());
+                if is_dir {
+                    cu_error_plain(b"cat", path, EISDIR);
+                    status = 1;
+                } else if !cu_cat_fd(fd) {
+                    status = 1;
+                }
+                sys(SYS_CLOSE, fd, 0, 0);
+            }
+        }
+    }
+    status
+}
+
+/// Print one directory's entries, sorted, one per line. Dotfiles
+/// are hidden unless `show_all` (-a), as in GNU ls.
+fn cu_list_dir(path: &[u8], show_all: bool) -> Result<(), i64> {
+    let mut names = [[0u8; 64]; 18];
+    let mut lens = [0usize; 18];
+    let count = cu_read_dir(path, &mut names, &mut lens)?;
+    // Insertion sort by name bytes (the reference sort order).
+    for i in 1..count {
+        let mut j = i;
+        while j > 0 && names[j][..lens[j]] < names[j - 1][..lens[j - 1]] {
+            names.swap(j, j - 1);
+            lens.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    for i in 0..count {
+        let name = &names[i][..lens[i]];
+        if !show_all && name.first() == Some(&b'.') {
+            continue;
+        }
+        cu_out(name);
+        cu_out(b"\n");
+    }
+    Ok(())
+}
+
+/// ls: list directory contents (default ".") or name file
+/// operands. With several operands, files print first, then each
+/// directory under a "<path>:" header separated by a blank line.
+/// Access trouble exits 2, as in GNU ls.
+fn coreutil_ls(args: &[&[u8]]) -> i64 {
+    let mut operands: [&[u8]; 8] = [b""; 8];
+    let (flags, count) = match cu_parse(args, CU_FLAG_A, &mut operands) {
+        Ok(parsed) => parsed,
+        Err(flag) => {
+            cu_parse_error(b"ls", flag);
+            return 2;
+        }
+    };
+    let default_operand: [&[u8]; 1] = [b"."];
+    let operands: &[&[u8]] = if count == 0 { &default_operand } else { &operands[..count] };
+    let show_all = flags & CU_FLAG_A != 0;
+
+    let mut status = 0;
+    let mut files: [&[u8]; 8] = [b""; 8];
+    let mut file_count = 0;
+    let mut dirs: [&[u8]; 8] = [b""; 8];
+    let mut dir_count = 0;
+    for &path in operands {
+        match cu_stat(path) {
+            Err(errno) => {
+                cu_error_path(b"ls", b"cannot access", path, errno);
+                status = 2;
+            }
+            Ok(st) if st.is_dir() => {
+                dirs[dir_count] = path;
+                dir_count += 1;
+            }
+            Ok(_) => {
+                files[file_count] = path;
+                file_count += 1;
+            }
+        }
+    }
+    // GNU ls sorts the file operands.
+    for i in 1..file_count {
+        let mut j = i;
+        while j > 0 && files[j] < files[j - 1] {
+            files.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    for &path in &files[..file_count] {
+        cu_out(path);
+        cu_out(b"\n");
+    }
+    let multiple = operands.len() > 1;
+    let mut first_group = file_count == 0;
+    for &path in &dirs[..dir_count] {
+        if multiple {
+            if !first_group {
+                cu_out(b"\n");
+            }
+            cu_out(path);
+            cu_out(b":\n");
+        }
+        first_group = false;
+        if let Err(errno) = cu_list_dir(path, show_all) {
+            cu_error_path(b"ls", b"cannot open directory", path, errno);
+            status = 2;
+        }
+    }
+    status
+}
+
+/// Copy one regular file's content. Err((is_dst, errno)) says which
+/// side failed so the caller can word the diagnostic.
+fn cu_copy_file(src: &[u8], dst: &[u8], perm: u32) -> Result<(), (bool, i64)> {
+    let src_fd = cu_open(src, O_RDONLY, 0).map_err(|errno| (false, errno))?;
+    let dst_fd = match cu_open(dst, O_WRONLY | O_CREAT | O_TRUNC, perm) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            sys(SYS_CLOSE, src_fd, 0, 0);
+            return Err((true, errno));
+        }
+    };
+    let mut result = Ok(());
+    loop {
+        let mut buf = [0u8; 256];
+        let n = sys(SYS_READ, src_fd, buf.as_mut_ptr() as u64, 256);
+        if n < 0 {
+            result = Err((false, -n));
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        if !cu_write(dst_fd, &buf[..n as usize]) {
+            result = Err((true, ENOSPC));
+            break;
+        }
+    }
+    sys(SYS_CLOSE, src_fd, 0, 0);
+    sys(SYS_CLOSE, dst_fd, 0, 0);
+    result
+}
+
+/// Copy a file or, recursively, a whole directory tree.
+fn cu_copy_tree(src: &[u8], dst: &[u8]) -> i64 {
+    let st = match cu_stat(src) {
+        Ok(st) => st,
+        Err(errno) => {
+            cu_error_path(b"cp", b"cannot stat", src, errno);
+            return 1;
+        }
+    };
+    if !st.is_dir() {
+        return match cu_copy_file(src, dst, st.perm()) {
+            Ok(()) => 0,
+            Err((true, errno)) => {
+                cu_error_path(b"cp", b"cannot create regular file", dst, errno);
+                1
+            }
+            Err((false, errno)) => {
+                cu_err(b"cp: cannot open '");
+                cu_err(src);
+                cu_err(b"' for reading: ");
+                cu_err(cu_strerror(errno));
+                cu_err(b"\n");
+                1
+            }
+        };
+    }
+    let mut cpath = [0u8; CU_PATH_MAX];
+    let mkdir_rc = match cu_cstr(dst, &mut cpath) {
+        Some(ptr) => sys(SYS_MKDIR, ptr, st.perm() as u64, 0),
+        None => -ENAMETOOLONG,
+    };
+    if mkdir_rc < 0 && mkdir_rc != -EEXIST {
+        cu_error_path(b"cp", b"cannot create directory", dst, -mkdir_rc);
+        return 1;
+    }
+    let mut names = [[0u8; 64]; 18];
+    let mut lens = [0usize; 18];
+    let count = match cu_read_dir(src, &mut names, &mut lens) {
+        Ok(count) => count,
+        Err(errno) => {
+            cu_error_path(b"cp", b"cannot open directory", src, errno);
+            return 1;
+        }
+    };
+    let mut status = 0;
+    for i in 0..count {
+        let name = &names[i][..lens[i]];
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let mut src_child = [0u8; CU_PATH_MAX];
+        let mut dst_child = [0u8; CU_PATH_MAX];
+        match (cu_join(src, name, &mut src_child), cu_join(dst, name, &mut dst_child)) {
+            (Some(src_len), Some(dst_len)) => {
+                status |= cu_copy_tree(&src_child[..src_len], &dst_child[..dst_len]);
+            }
+            _ => {
+                cu_error_path(b"cp", b"cannot copy", src, ENAMETOOLONG);
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+/// cp: copy files, or directory trees with -r. When the
+/// destination is an existing directory, sources land inside it
+/// under their base names; several sources require that.
+fn coreutil_cp(args: &[&[u8]]) -> i64 {
+    let mut operands: [&[u8]; 8] = [b""; 8];
+    let (flags, count) = match cu_parse(args, CU_FLAG_R, &mut operands) {
+        Ok(parsed) => parsed,
+        Err(flag) => {
+            cu_parse_error(b"cp", flag);
+            return 1;
+        }
+    };
+    if count == 0 {
+        cu_err(b"cp: missing file operand\nTry 'cp --help' for more information.\n");
+        return 1;
+    }
+    if count == 1 {
+        cu_err(b"cp: missing destination file operand after '");
+        cu_err(operands[0]);
+        cu_err(b"'\nTry 'cp --help' for more information.\n");
+        return 1;
+    }
+    let recursive = flags & CU_FLAG_R != 0;
+    let dst = operands[count - 1];
+    let dst_stat = cu_stat(dst);
+    let dst_is_dir = matches!(dst_stat, Ok(ref st) if st.is_dir());
+    if count > 2 && !dst_is_dir {
+        match dst_stat {
+            Err(errno) => cu_error_path(b"cp", b"target", dst, errno),
+            Ok(_) => {
+                cu_err(b"cp: target '");
+                cu_err(dst);
+                cu_err(b"' is not a directory\n");
+            }
+        }
+        return 1;
+    }
+    let mut status = 0;
+    for &src in &operands[..count - 1] {
+        let st = match cu_stat(src) {
+            Ok(st) => st,
+            Err(errno) => {
+                cu_error_path(b"cp", b"cannot stat", src, errno);
+                status = 1;
+                continue;
+            }
+        };
+        if st.is_dir() && !recursive {
+            cu_err(b"cp: -r not specified; omitting directory '");
+            cu_err(src);
+            cu_err(b"'\n");
+            status = 1;
+            continue;
+        }
+        let mut target_buf = [0u8; CU_PATH_MAX];
+        let target: &[u8] = if dst_is_dir {
+            match cu_join(dst, cu_basename(src), &mut target_buf) {
+                Some(len) => &target_buf[..len],
+                None => {
+                    cu_error_path(b"cp", b"cannot copy", src, ENAMETOOLONG);
+                    status = 1;
+                    continue;
+                }
+            }
+        } else {
+            dst
+        };
+        if let Ok(target_stat) = cu_stat(target) {
+            if target_stat.ino == st.ino && !st.is_dir() {
+                cu_err(b"cp: '");
+                cu_err(src);
+                cu_err(b"' and '");
+                cu_err(target);
+                cu_err(b"' are the same file\n");
+                status = 1;
+                continue;
+            }
+            if st.is_dir() && !target_stat.is_dir() {
+                cu_err(b"cp: cannot overwrite non-directory '");
+                cu_err(target);
+                cu_err(b"' with directory '");
+                cu_err(src);
+                cu_err(b"'\n");
+                status = 1;
+                continue;
+            }
+        }
+        status |= cu_copy_tree(src, target);
+    }
+    status
+}
+
+/// Remove a file, or a whole directory tree (children first).
+fn cu_remove_tree(path: &[u8]) -> i64 {
+    let st = match cu_stat(path) {
+        Ok(st) => st,
+        Err(errno) => {
+            cu_error_path(b"rm", b"cannot remove", path, errno);
+            return 1;
+        }
+    };
+    let mut cpath = [0u8; CU_PATH_MAX];
+    let ptr = match cu_cstr(path, &mut cpath) {
+        Some(ptr) => ptr,
+        None => {
+            cu_error_path(b"rm", b"cannot remove", path, ENAMETOOLONG);
+            return 1;
+        }
+    };
+    if !st.is_dir() {
+        let rc = sys(SYS_UNLINK, ptr, 0, 0);
+        if rc < 0 {
+            cu_error_path(b"rm", b"cannot remove", path, -rc);
+            return 1;
+        }
+        return 0;
+    }
+    let mut names = [[0u8; 64]; 18];
+    let mut lens = [0usize; 18];
+    let count = match cu_read_dir(path, &mut names, &mut lens) {
+        Ok(count) => count,
+        Err(errno) => {
+            cu_error_path(b"rm", b"cannot remove", path, errno);
+            return 1;
+        }
+    };
+    let mut status = 0;
+    for i in 0..count {
+        let name = &names[i][..lens[i]];
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let mut child = [0u8; CU_PATH_MAX];
+        match cu_join(path, name, &mut child) {
+            Some(len) => status |= cu_remove_tree(&child[..len]),
+            None => {
+                cu_error_path(b"rm", b"cannot remove", path, ENAMETOOLONG);
+                status = 1;
+            }
+        }
+    }
+    let rc = sys(SYS_RMDIR, ptr, 0, 0);
+    if rc < 0 {
+        cu_error_path(b"rm", b"cannot remove", path, -rc);
+        status = 1;
+    }
+    status
+}
+
+/// rm: remove files; directories need -r. -f ignores missing
+/// operands (and a missing operand list). Removing "/" recursively
+/// is refused, as in GNU rm.
+fn coreutil_rm(args: &[&[u8]]) -> i64 {
+    let mut operands: [&[u8]; 8] = [b""; 8];
+    let (flags, count) = match cu_parse(args, CU_FLAG_R | CU_FLAG_F, &mut operands) {
+        Ok(parsed) => parsed,
+        Err(flag) => {
+            cu_parse_error(b"rm", flag);
+            return 1;
+        }
+    };
+    let recursive = flags & CU_FLAG_R != 0;
+    let force = flags & CU_FLAG_F != 0;
+    if count == 0 {
+        if force {
+            return 0;
+        }
+        cu_err(b"rm: missing operand\nTry 'rm --help' for more information.\n");
+        return 1;
+    }
+    let mut status = 0;
+    for &path in &operands[..count] {
+        if recursive && path == b"/" {
+            cu_err(b"rm: it is dangerous to operate recursively on '/'\n");
+            cu_err(b"rm: use --no-preserve-root to override this failsafe\n");
+            status = 1;
+            continue;
+        }
+        match cu_stat(path) {
+            Err(ENOENT) if force => {}
+            Err(errno) => {
+                cu_error_path(b"rm", b"cannot remove", path, errno);
+                status = 1;
+            }
+            Ok(st) if st.is_dir() && !recursive => {
+                cu_error_path(b"rm", b"cannot remove", path, EISDIR);
+                status = 1;
+            }
+            Ok(_) => status |= cu_remove_tree(path),
+        }
+    }
+    status
+}
+
+/// Redirect stdout and stderr into /capture.txt so the check can
+/// compare a coreutil's exact output bytes. Returns the saved
+/// descriptors and the capture descriptor.
+fn cu_capture_begin() -> Option<(u64, u64, u64)> {
+    let cap = cu_open(b"/capture.txt", O_RDWR | O_CREAT | O_TRUNC, 0o644).ok()?;
+    let saved_out = sys(SYS_DUP, 1, 0, 0);
+    let saved_err = sys(SYS_DUP, 2, 0, 0);
+    if saved_out < 0 || saved_err < 0 {
+        return None;
+    }
+    sys(SYS_DUP2, cap, 1, 0);
+    sys(SYS_DUP2, cap, 2, 0);
+    Some((saved_out as u64, saved_err as u64, cap))
+}
+
+/// Restore stdout/stderr and read the captured bytes into `buf`.
+fn cu_capture_end(saved_out: u64, saved_err: u64, cap: u64, buf: &mut [u8; 1024]) -> usize {
+    sys(SYS_DUP2, saved_out, 1, 0);
+    sys(SYS_DUP2, saved_err, 2, 0);
+    sys(SYS_CLOSE, saved_out, 0, 0);
+    sys(SYS_CLOSE, saved_err, 0, 0);
+    sys(SYS_LSEEK, cap, 0, 0);
+    let mut len = 0;
+    loop {
+        let n = sys(SYS_READ, cap, buf[len..].as_mut_ptr() as u64, (buf.len() - len) as u64);
+        if n <= 0 {
+            break;
+        }
+        len += n as usize;
+        if len >= buf.len() {
+            break;
+        }
+    }
+    sys(SYS_CLOSE, cap, 0, 0);
+    len
+}
+
+/// Create a file with exact content for the coreutils check.
+fn cu_check_write(path: u64, content: &[u8]) -> bool {
+    let fd = sys(SYS_OPEN, path, O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+    if fd < 0 {
+        return false;
+    }
+    let written = cu_write(fd as u64, content);
+    let closed = sys(SYS_CLOSE, fd as u64, 0, 0) == 0;
+    written && closed
+}
+
+/// Unit-021 check: the five coreutils over the syscall interface,
+/// with stdout/stderr captured through dup2 so output bytes, error
+/// messages and exit codes are compared exactly against the GNU
+/// reference behaviour, and filesystem effects verified by raw
+/// syscalls afterwards.
+fn coreutils_check() -> bool {
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !($cond) {
+                serial_write($msg);
+                return false;
+            }
+        };
+    }
+    macro_rules! capture_check {
+        ($buf:ident, $call:expr, $want_rc:expr, $want_out:expr, $msg:expr) => {{
+            let (saved_out, saved_err, cap) = match cu_capture_begin() {
+                Some(saved) => saved,
+                None => {
+                    serial_write("FerrumOS: coreutils capture failed\n");
+                    return false;
+                }
+            };
+            let rc = $call;
+            let len = cu_capture_end(saved_out, saved_err, cap, &mut $buf);
+            check!(rc == $want_rc && &$buf[..len] == $want_out, $msg);
+        }};
+    }
+
+    // Fixture: /cu with two files, a dotfile and a subdirectory.
+    check!(sys(SYS_MKDIR, c"/cu".as_ptr() as u64, 0o755, 0) == 0,
+        "FerrumOS: coreutils mkdir fixture failed\n");
+    check!(sys(SYS_CHDIR, c"/cu".as_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: coreutils chdir fixture failed\n");
+    check!(cu_check_write(c"a.txt".as_ptr() as u64, b"alpha\n"),
+        "FerrumOS: coreutils fixture a.txt failed\n");
+    check!(cu_check_write(c"b.txt".as_ptr() as u64, b"beta\n"),
+        "FerrumOS: coreutils fixture b.txt failed\n");
+    check!(cu_check_write(c".hidden".as_ptr() as u64, b"secret\n"),
+        "FerrumOS: coreutils fixture .hidden failed\n");
+    check!(sys(SYS_MKDIR, c"sub".as_ptr() as u64, 0o755, 0) == 0,
+        "FerrumOS: coreutils fixture sub failed\n");
+    check!(cu_check_write(c"sub/c.txt".as_ptr() as u64, b"gamma\n"),
+        "FerrumOS: coreutils fixture sub/c.txt failed\n");
+
+    let mut buf = [0u8; 1024];
+
+    // echo: spacing, -n, and the bare newline.
+    capture_check!(buf, coreutil_echo(&[b"hello", b"world"]), 0, b"hello world\n",
+        "FerrumOS: coreutils echo output mismatch\n");
+    capture_check!(buf, coreutil_echo(&[b"-n", b"hi"]), 0, b"hi",
+        "FerrumOS: coreutils echo -n mismatch\n");
+    capture_check!(buf, coreutil_echo(&[]), 0, b"\n",
+        "FerrumOS: coreutils echo empty mismatch\n");
+    serial_write("FerrumOS: coreutils echo OK\n");
+
+    // ls: sorted, dotfiles hidden, -a shows them, file operand,
+    // exact error message and exit 2, invalid option exit 2.
+    capture_check!(buf, coreutil_ls(&[]), 0, b"a.txt\nb.txt\nsub\n",
+        "FerrumOS: coreutils ls output mismatch\n");
+    capture_check!(buf, coreutil_ls(&[b"-a"]), 0, b".\n..\n.hidden\na.txt\nb.txt\nsub\n",
+        "FerrumOS: coreutils ls -a mismatch\n");
+    capture_check!(buf, coreutil_ls(&[b"a.txt"]), 0, b"a.txt\n",
+        "FerrumOS: coreutils ls file operand mismatch\n");
+    capture_check!(buf, coreutil_ls(&[b"nope"]), 2,
+        b"ls: cannot access 'nope': No such file or directory\n",
+        "FerrumOS: coreutils ls missing mismatch\n");
+    capture_check!(buf, coreutil_ls(&[b"-z"]), 2,
+        b"ls: invalid option -- 'z'\nTry 'ls --help' for more information.\n",
+        "FerrumOS: coreutils ls invalid option mismatch\n");
+    serial_write("FerrumOS: coreutils ls OK\n");
+
+    // cat: concatenation, error-then-continue, directory error.
+    capture_check!(buf, coreutil_cat(&[b"a.txt", b"b.txt"]), 0, b"alpha\nbeta\n",
+        "FerrumOS: coreutils cat output mismatch\n");
+    capture_check!(buf, coreutil_cat(&[b"nope", b"a.txt"]), 1,
+        b"cat: nope: No such file or directory\nalpha\n",
+        "FerrumOS: coreutils cat missing mismatch\n");
+    capture_check!(buf, coreutil_cat(&[b"sub"]), 1, b"cat: sub: Is a directory\n",
+        "FerrumOS: coreutils cat directory mismatch\n");
+    serial_write("FerrumOS: coreutils cat OK\n");
+
+    // cp: plain copy, copy into a directory, -r tree copy, and the
+    // exact GNU diagnostics for the failure shapes.
+    check!(coreutil_cp(&[b"a.txt", b"copy.txt"]) == 0,
+        "FerrumOS: coreutils cp failed\n");
+    capture_check!(buf, coreutil_cat(&[b"copy.txt"]), 0, b"alpha\n",
+        "FerrumOS: coreutils cp content mismatch\n");
+    check!(coreutil_cp(&[b"a.txt", b"sub"]) == 0,
+        "FerrumOS: coreutils cp into dir failed\n");
+    let mut stat_buf = [0u8; 144];
+    check!(sys(SYS_STAT, c"sub/a.txt".as_ptr() as u64, stat_buf.as_mut_ptr() as u64, 0) == 0,
+        "FerrumOS: coreutils cp into dir missing\n");
+    capture_check!(buf, coreutil_cp(&[b"sub", b"dest"]), 1,
+        b"cp: -r not specified; omitting directory 'sub'\n",
+        "FerrumOS: coreutils cp omitting mismatch\n");
+    check!(coreutil_cp(&[b"-r", b"sub", b"subcopy"]) == 0,
+        "FerrumOS: coreutils cp -r failed\n");
+    capture_check!(buf, coreutil_cat(&[b"subcopy/c.txt"]), 0, b"gamma\n",
+        "FerrumOS: coreutils cp -r content mismatch\n");
+    capture_check!(buf, coreutil_cp(&[b"nope", b"x"]), 1,
+        b"cp: cannot stat 'nope': No such file or directory\n",
+        "FerrumOS: coreutils cp missing mismatch\n");
+    capture_check!(buf, coreutil_cp(&[b"a.txt", b"a.txt"]), 1,
+        b"cp: 'a.txt' and 'a.txt' are the same file\n",
+        "FerrumOS: coreutils cp same file mismatch\n");
+    capture_check!(buf, coreutil_cp(&[b"a.txt"]), 1,
+        b"cp: missing destination file operand after 'a.txt'\nTry 'cp --help' for more information.\n",
+        "FerrumOS: coreutils cp missing operand mismatch\n");
+    serial_write("FerrumOS: coreutils cp OK\n");
+
+    // rm: plain remove, directory refusal, -r tree remove, missing
+    // operand shapes, -f silence, and the root failsafe.
+    check!(coreutil_rm(&[b"copy.txt"]) == 0, "FerrumOS: coreutils rm failed\n");
+    check!(sys(SYS_STAT, c"copy.txt".as_ptr() as u64, stat_buf.as_mut_ptr() as u64, 0) == -ENOENT,
+        "FerrumOS: coreutils rm still exists\n");
+    capture_check!(buf, coreutil_rm(&[b"subcopy"]), 1,
+        b"rm: cannot remove 'subcopy': Is a directory\n",
+        "FerrumOS: coreutils rm directory mismatch\n");
+    check!(coreutil_rm(&[b"-r", b"subcopy"]) == 0,
+        "FerrumOS: coreutils rm -r failed\n");
+    check!(sys(SYS_STAT, c"subcopy/c.txt".as_ptr() as u64, stat_buf.as_mut_ptr() as u64, 0) == -ENOENT,
+        "FerrumOS: coreutils rm -r child remains\n");
+    check!(sys(SYS_STAT, c"subcopy".as_ptr() as u64, stat_buf.as_mut_ptr() as u64, 0) == -ENOENT,
+        "FerrumOS: coreutils rm -r remains\n");
+    capture_check!(buf, coreutil_rm(&[b"nope"]), 1,
+        b"rm: cannot remove 'nope': No such file or directory\n",
+        "FerrumOS: coreutils rm missing mismatch\n");
+    check!(coreutil_rm(&[b"-f", b"nope"]) == 0,
+        "FerrumOS: coreutils rm -f mismatch\n");
+    capture_check!(buf, coreutil_rm(&[b"-r", b"/"]), 1,
+        b"rm: it is dangerous to operate recursively on '/'\nrm: use --no-preserve-root to override this failsafe\n",
+        "FerrumOS: coreutils rm root failsafe mismatch\n");
+    serial_write("FerrumOS: coreutils rm OK\n");
+
+    // Clean the fixture away with the tools themselves.
+    check!(sys(SYS_CHDIR, c"/".as_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: coreutils chdir root failed\n");
+    check!(coreutil_rm(&[b"-r", b"/cu"]) == 0,
+        "FerrumOS: coreutils cleanup rm -r failed\n");
+    check!(sys(SYS_STAT, c"/cu".as_ptr() as u64, stat_buf.as_mut_ptr() as u64, 0) == -ENOENT,
+        "FerrumOS: coreutils cleanup remains\n");
+    check!(sys(SYS_UNLINK, c"/capture.txt".as_ptr() as u64, 0, 0) == 0,
+        "FerrumOS: coreutils capture unlink failed\n");
+    serial_write("FerrumOS: unit-021 verified\n");
+    true
+}
+
 /// One file in the FerrumOS ramfs.
 struct RamFile {
     name: [u8; 16],
@@ -1572,14 +2502,46 @@ fn filesystem_check() -> bool {
 }
 
 /// Run one shell command line. Returns false when the shell should exit.
+/// The coreutils (unit-021) run as user programs over the syscall
+/// interface; help, version, uname and exit stay shell built-ins.
 fn shell_command(line: &[u8]) -> bool {
-    if line == b"help" {
-        serial_write("FerrumOS shell commands: help, echo, version, uname, exit\n");
-    } else if line.starts_with(b"echo ") {
-        for &byte in &line[5..] {
-            serial_write_byte(byte);
+    // Split the line into words for the coreutils dispatch.
+    let mut args: [&[u8]; 8] = [b""; 8];
+    let mut arg_count = 0;
+    for word in line.split(|&byte| byte == b' ') {
+        if !word.is_empty() && arg_count < args.len() {
+            args[arg_count] = word;
+            arg_count += 1;
         }
-        serial_write("\n");
+    }
+    if arg_count > 0 {
+        let rest = &args[1..arg_count];
+        match args[0] {
+            b"ls" => {
+                coreutil_ls(rest);
+                return true;
+            }
+            b"cat" => {
+                coreutil_cat(rest);
+                return true;
+            }
+            b"echo" => {
+                coreutil_echo(rest);
+                return true;
+            }
+            b"cp" => {
+                coreutil_cp(rest);
+                return true;
+            }
+            b"rm" => {
+                coreutil_rm(rest);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if line == b"help" {
+        serial_write("FerrumOS shell commands: help, ls, cat, echo, cp, rm, version, uname, exit\n");
     } else if line == b"version" {
         serial_write("FerrumOS 0.1.0\n");
     } else if line == b"uname" {
@@ -5157,6 +6119,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !syscall_abi_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !coreutils_check() {
         debug_exit(0x11);
         halt_loop()
     }

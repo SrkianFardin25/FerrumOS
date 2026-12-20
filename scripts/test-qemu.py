@@ -44,6 +44,7 @@ EXPECTED = [
     "FerrumOS: delete notes.txt OK",
     "milestone 6 verified",
     "FerrumOS: milestone 7 - shell ready",
+    "ferrum$ ls",
     "ferrum$ echo ferrum",
     "FerrumOS 0.1.0",
     "milestone 7 verified",
@@ -118,6 +119,12 @@ EXPECTED = [
     "FerrumOS: syscall errno semantics OK",
     "FerrumOS: syscall unlink open file OK",
     "unit-020 verified",
+    "FerrumOS: coreutils echo OK",
+    "FerrumOS: coreutils ls OK",
+    "FerrumOS: coreutils cat OK",
+    "FerrumOS: coreutils cp OK",
+    "FerrumOS: coreutils rm OK",
+    "unit-021 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
@@ -247,7 +254,7 @@ def run_boot(label, disk_img):
                         mon.settimeout(2)
                         mon.connect(MONITOR_SOCK)
                         mon.recv(4096)
-                        for command in ("echo ferrum", "version", "exit"):
+                        for command in ("ls", "echo ferrum", "version", "exit"):
                             for ch in command:
                                 key = "spc" if ch == " " else ch
                                 mon.sendall(f"sendkey {key}\n".encode())
