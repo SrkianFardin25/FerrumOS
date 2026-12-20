@@ -56,6 +56,9 @@ EXPECTED = [
     "unit-009 verified",
     "FerrumOS: PIT timer IRQ ticks",
     "unit-010 verified",
+    "FerrumOS: keyboard IRQ waiting",
+    "FerrumOS: keyboard IRQ scancodes x y",
+    "unit-011 verified",
 ]
 
 
@@ -93,6 +96,7 @@ def main():
     sent_keys = False
     sent_shell = False
     took_screenshot = False
+    sent_irq_keys = False
     try:
         while time.time() < deadline:
             if proc.poll() is not None:
@@ -141,6 +145,19 @@ def main():
                         mon.sendall(f"screendump {shot}\n".encode())
                         time.sleep(0.5)
                     took_screenshot = True
+                except OSError:
+                    pass
+                time.sleep(0.5)
+            elif not sent_irq_keys and "keyboard IRQ waiting" in log and os.path.exists(MONITOR_SOCK):
+                try:
+                    with socket.socket(socket.AF_UNIX) as mon:
+                        mon.settimeout(2)
+                        mon.connect(MONITOR_SOCK)
+                        mon.recv(4096)
+                        for key in ("x", "y"):
+                            mon.sendall(f"sendkey {key}\n".encode())
+                            time.sleep(0.5)
+                    sent_irq_keys = True
                 except OSError:
                     pass
                 time.sleep(0.5)

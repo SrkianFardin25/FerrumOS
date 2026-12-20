@@ -1055,6 +1055,79 @@ fn exit_boot_services_check(
     }
 }
 
+core::arch::global_asm!(
+    ".global ferrum_keyboard_handler",
+    "ferrum_keyboard_handler:",
+    "push rax",
+    "in al, 0x60",
+    "mov byte ptr [rip + ferrum_last_scancode], al",
+    "inc dword ptr [rip + ferrum_keyboard_irqs]",
+    "mov al, 0x20",
+    "out 0x20, al",
+    "pop rax",
+    "iretq",
+    ".global ferrum_last_scancode",
+    "ferrum_last_scancode: .byte 0",
+    ".global ferrum_keyboard_irqs",
+    "ferrum_keyboard_irqs: .long 0",
+);
+
+extern "C" {
+    fn ferrum_keyboard_handler();
+    static ferrum_last_scancode: u8;
+    static ferrum_keyboard_irqs: u32;
+}
+
+/// Unit-011: PS/2 keyboard IRQ driver.
+///
+/// Key presses arrive as IRQ1 interrupts on vector 33 and FerrumOS's
+/// own handler reads the scancode from port 0x60. No UEFI input is
+/// involved; boot services are already exited. Reference behaviour:
+/// make codes 0x2D for 'x' and 0x15 for 'y', as in the Linux i8042 driver.
+fn ps2_keyboard_check() -> bool {
+    unsafe {
+        // SAFETY: IDT update and PIC unmask are the unit under test;
+        // interrupts are enabled only after the handler is installed.
+        let cs: u16;
+        asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+        IDT[33].set(ferrum_keyboard_handler as *const () as usize as u64, cs);
+        // Drain any pending scancode, then unmask IRQ0 and IRQ1.
+        let _ = inb(0x60);
+        outb(0x21, 0xFC);
+        serial_write("FerrumOS: keyboard IRQ waiting\n");
+        asm!("sti", options(nomem, nostack));
+        let mut saw_x = false;
+        let mut saw_y = false;
+        let mut spins: u64 = 0;
+        loop {
+            let code = core::ptr::addr_of!(ferrum_last_scancode).read_volatile();
+            if code == 0x2D {
+                saw_x = true;
+            }
+            if code == 0x15 {
+                saw_y = true;
+            }
+            if saw_x && saw_y {
+                break;
+            }
+            asm!("hlt", options(nomem, nostack));
+            spins += 1;
+            if spins > 2_000_000 {
+                asm!("cli", options(nomem, nostack));
+                serial_write("FerrumOS: keyboard IRQ timeout\n");
+                return false;
+            }
+        }
+        asm!("cli", options(nomem, nostack));
+        let irqs = core::ptr::addr_of!(ferrum_keyboard_irqs).read_volatile();
+        serial_write("FerrumOS: keyboard IRQ scancodes x y, irqs ");
+        serial_write_u64(irqs as u64);
+        serial_write("\n");
+        serial_write("FerrumOS: unit-011 verified\n");
+        true
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -1141,6 +1214,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !pit_timer_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !ps2_keyboard_check() {
         debug_exit(0x11);
         halt_loop()
     }
