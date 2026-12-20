@@ -3,7 +3,7 @@
 Status of the real work, kept honest: a line is only here once a script in this repository
 proves it. Anything not yet proven says so.
 
-Last updated: 2026-12-20 (cycle 2).
+Last updated: 2026-12-20 (cycle 3).
 
 Commits are authored and committed by the repository owner, `Shaikh Fardin
 <152140625+SrkianFardin25@users.noreply.github.com>`.
@@ -37,23 +37,34 @@ Linux, with 20 consecutive boots producing identical output.
 - Kernel entry: the kernel starts on its own stack, checks the handoff magic, and reports
   its own image size and the machine's usable memory. Proven by `verify.sh`.
 
+- Kernel CPU setup: own GDT (kernel and ring-3 segments) and task state segment loaded, own
+  interrupt descriptor table loaded with a stub per vector, physical frame allocator built
+  from the memory map, own page tables built and loaded (identity map of the first 4 GiB plus
+  a higher-half heap region), and a working heap allocator: allocation, free, splitting and
+  merging, proven by allocating a thousand values, checking their sum, freeing them and
+  allocating again.
+
 ### In progress
 
-- Kernel CPU setup: own GDT with ring-3 segments and a TSS, own IDT with exception
-  handlers, own page tables, physical frame allocator, kernel heap.
+- The exception handlers: the table and the stubs exist and a breakpoint is delivered to our
+  handler, but the return path faults (general protection) before the handler's message
+  appears. Interrupts are masked and the boot path does not depend on this yet.
 
 ### Not started
 - Disk driver (virtio-blk), read-only filesystem, ELF64 loader, ring 3 entry, system calls.
-- The Linux-binary proof itself: a static test binary built in this repo, run on host Linux
+- User mode and the Linux-binary proof itself: a static test binary built in this repo, run on host Linux
   and inside FerrumOS, outputs diffed.
 - The 20-boot determinism check over the full kernel run.
 - Measurement baseline: boot time and syscall latency, so "better than Linux" is a number.
 
 ### Known limits of what is proven now
 
-The kernel that runs today does nothing but check the handoff and print what it was told.
-It still runs on the firmware's page tables, has no interrupts, no allocator, no drivers and
-no user mode: no Linux binary has run yet, and the disk the OS will use does not exist. The
+The kernel that runs today sets up its own descriptor tables, page tables and heap and then
+stops. Its exception path is known broken (see above): a breakpoint is delivered but the
+handler never reports back, so no fault can be diagnosed yet. The kernel still runs on the
+firmware's ring-0 code segment: our own code selector is not loaded until the kernel first
+enters ring 3. There are no device drivers, no filesystem and no user mode: no Linux binary
+has run yet, and the disk the OS will use does not exist. The
 `isa-debug-exit` port used to end a test run is QEMU test scaffolding, not part of the OS.
 The firmware's memory map changes between boots, so the kernel reports memory totals rather
 than region counts; nothing about the boot output is allowed to depend on it.

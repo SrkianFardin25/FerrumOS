@@ -81,10 +81,25 @@ else
     bad "the run did not end cleanly (status $(cat "$BUILD_DIR/boot-1.log.status" 2>/dev/null))"
 fi
 
-if grep -q "FerrumOS kernel: stage 2 ok" "$BUILD_DIR/boot-1.log"; then
-    ok "the kernel accepts the handoff and reports the machine's memory"
+if grep -q "FerrumOS kernel: own page tables in use" "$BUILD_DIR/boot-1.log"; then
+    ok "the kernel builds and loads its own page tables"
+else
+    bad "the kernel did not get to its own page tables"
+fi
+
+if grep -q "FerrumOS kernel: heap check: vec 1000 items (sum 1498500)" "$BUILD_DIR/boot-1.log"; then
+    ok "the heap allocates, frees and reuses memory (values checked, not just a pointer)"
+else
+    bad "the heap check did not pass"
+fi
+
+if grep -q "FerrumOS kernel: stage 3 ok" "$BUILD_DIR/boot-1.log"; then
+    ok "the kernel finishes its startup"
 else
     bad "the kernel did not finish its startup"
+    echo "---- serial output ----"
+    cat "$BUILD_DIR/boot-1.log"
+    echo "-----------------------"
 fi
 
 # --- 3. boots are deterministic -------------------------------------------------------

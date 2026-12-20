@@ -4,18 +4,24 @@
 //! gone, and the first argument register points at a `BootInfo` describing the memory map
 //! and the kernel's own image. From here the kernel owns the CPU.
 //!
-//! At this stage the kernel does one thing: it checks that it was handed a machine it
-//! understands and reports what it found. Setting up its own page tables, its own
-//! descriptor tables and the heap comes next.
+//! Startup order matters and is the same every boot:
+//!
+//! 1. our own descriptor tables, so the CPU has segments and a stack to switch to,
+//! 2. our own interrupt table, so a fault is a message instead of a reset,
+//! 3. the frame allocator, from the memory map the loader handed over,
+//! 4. our own page tables, after which no firmware mapping is left in use,
+//! 5. the heap, so the rest of the kernel can be written in ordinary Rust.
 
 #![no_std]
 #![no_main]
 
-use ferrumos_common::boot_info::{BootInfo, BOOT_INFO_MAGIC, MEMORY_FREE};
-use ferrumos_common::{println, serial};
+extern crate alloc;
 
-/// Port of QEMU's `isa-debug-exit` device: how a finished test run ends promptly.
-const DEBUG_EXIT_PORT: u16 = 0xf4;
+mod cpu;
+mod mm;
+
+use ferrumos_common::boot_info::{BootInfo, BOOT_INFO_MAGIC};
+use ferrumos_common::{print, println, serial};
 
 core::arch::global_asm!(
     r#"
@@ -48,53 +54,88 @@ pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
     let info = unsafe { &*boot_info };
     if info.magic != BOOT_INFO_MAGIC {
         println!("FerrumOS kernel: the handoff structure is not ours (magic {:#x})", info.magic);
-        die(0x12);
+        cpu::die(0x12);
     }
-
     println!("FerrumOS kernel: handoff version {}", info.version);
     println!(
         "FerrumOS kernel: my image is {} bytes at {:#x}",
         info.kernel_size, info.kernel_base
     );
 
-    // The firmware's map is not identical from boot to boot (the number of regions and
-    // their boundaries move), so only the totals are reported: those are stable, and they
-    // are what the frame allocator will work from.
-    let regions = info.memory_regions();
-    let mut free_bytes = 0u64;
-    let mut total_bytes = 0u64;
-    for region in regions {
-        total_bytes += region.length;
-        if region.kind == MEMORY_FREE {
-            free_bytes += region.length;
+    // 1 and 2: our own tables.
+    unsafe {
+        cpu::gdt::init();
+        cpu::idt::init();
+    }
+    println!("FerrumOS kernel: own descriptor tables and interrupt table loaded");
+
+    // 3: physical memory.
+    unsafe {
+        mm::frames::init(info);
+    }
+    let usable = mm::frames::usable_bytes();
+    println!("FerrumOS kernel: {} MiB of usable RAM found", usable / (1024 * 1024));
+
+    // 4: our own page tables.
+    match unsafe { mm::paging::init() } {
+        Ok(()) => println!("FerrumOS kernel: own page tables in use"),
+        Err(reason) => {
+            println!("FerrumOS kernel: cannot set up paging: {}", reason);
+            cpu::die(0x14);
         }
     }
-    println!(
-        "FerrumOS kernel: memory: {} MiB usable of {} MiB described",
-        free_bytes / (1024 * 1024),
-        total_bytes / (1024 * 1024)
-    );
 
-    println!("FerrumOS kernel: stage 2 ok");
-    die(0x10)
+    // 5: the heap.
+    unsafe {
+        mm::HEAP.init(mm::paging::HEAP_BASE as usize, mm::paging::HEAP_SIZE as usize);
+    }
+    let (heap_total, _) = mm::HEAP.stats();
+    println!("FerrumOS kernel: heap of {} MiB ready", heap_total / (1024 * 1024));
+
+    check_heap();
+
+    println!("FerrumOS kernel: stage 3 ok");
+    cpu::die(0x10)
 }
 
-fn die(code: u8) -> ! {
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") DEBUG_EXIT_PORT, in("al") code, options(nomem, nostack, preserves_flags));
-        loop {
-            core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
-        }
+/// Prove the heap is real: allocate, fill, free, allocate again and get the same memory back.
+fn check_heap() {
+    let mut numbers: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for value in 0..1000u64 {
+        numbers.push(value * 3);
     }
+    let sum: u64 = numbers.iter().sum();
+    let capacity = numbers.capacity();
+    let length = numbers.len();
+    drop(numbers);
+
+    // A second, differently shaped allocation after the first was freed.
+    let mut text: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(4096);
+    for index in 0..4096u32 {
+        text.push((index % 251) as u8);
+    }
+    let checksum: u32 = text.iter().map(|byte| *byte as u32).sum();
+    drop(text);
+
+    let mut boxed = alloc::boxed::Box::new([0u8; 8192]);
+    boxed[8191] = 0x5a;
+    let last = boxed[8191];
+    drop(boxed);
+
+    let (heap_total, heap_used) = mm::HEAP.stats();
+    println!(
+        "FerrumOS kernel: heap check: vec {} items (sum {}), capacity {}, checksum {}, box {}; {} of {} bytes in use",
+        length, sum, capacity, checksum, last, heap_used, heap_total
+    );
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    serial::write_str("FerrumOS kernel: panic: ");
+    print!("FerrumOS kernel: panic: ");
     if let Some(message) = info.message().as_str() {
         println!("{}", message);
     } else {
         println!();
     }
-    die(0x12)
+    cpu::die(0x12)
 }

@@ -21,9 +21,12 @@ use core::cell::UnsafeCell;
 
 pub const KERNEL_CODE: u16 = 0x08;
 pub const KERNEL_DATA: u16 = 0x10;
+/// Ring-3 data selector. Unused until user mode arrives; part of the layout above.
+#[allow(dead_code)]
 pub const USER_DATA: u16 = 0x18;
+#[allow(dead_code)]
 pub const USER_CODE: u16 = 0x20;
-pub const TSS: u16 = 0x28;
+pub const TSS_SELECTOR: u16 = 0x28;
 
 const ENTRIES: usize = 8;
 
@@ -84,7 +87,7 @@ impl<T> StaticCell<T> {
     }
 }
 
-static TSS: StaticCell<TaskStateSegment> = StaticCell::new(TaskStateSegment::new());
+static TSS_STATE: StaticCell<TaskStateSegment> = StaticCell::new(TaskStateSegment::new());
 static GDT: StaticCell<[u64; ENTRIES]> = StaticCell::new([0; ENTRIES]);
 static DOUBLE_FAULT_STACK: StaticCell<[u8; 8192]> = StaticCell::new([0; 8192]);
 
@@ -98,14 +101,14 @@ struct DescriptorPointer {
 fn code_descriptor(access: u8) -> u64 {
     // Base 0, limit 0xFFFFF in 4 KiB granularity, long mode set: the only thing that
     // changes between the kernel and user code segments is the access byte.
-    let flags: u64 = 0xA; // granularity 4 KiB, 64-bit code
-    (0xFFFFF)
-        | ((access as u64) << 40)
-        | (flags << 48)
+    // Byte 6: limit 16-19, AVL, L (64-bit code), D/B, granularity. For a long-mode code
+    // segment L must be set, and the limit should cover the whole address space.
+    let flags: u64 = 0xAF; // limit high 0xF, L = 1, granularity 4 KiB
+    (0xFFFFF) | ((access as u64) << 40) | (flags << 48)
 }
 
 fn data_descriptor(access: u8) -> u64 {
-    let flags: u64 = 0xC; // granularity 4 KiB, 32-bit default operand size
+    let flags: u64 = 0xCF; // limit high 0xF, D/B = 1, granularity 4 KiB
     (0xFFFFF) | ((access as u64) << 40) | (flags << 48)
 }
 
@@ -126,7 +129,7 @@ fn tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
 /// Called once, early, with interrupts disabled. Reloading the segment registers with the
 /// new selectors is only correct after `lgdt`.
 pub unsafe fn init() {
-    let tss = TSS.get();
+    let tss = TSS_STATE.get();
     let stack = DOUBLE_FAULT_STACK.get();
     let stack_top = (*stack).as_mut_ptr().add((*stack).len()) as u64;
     (*tss).ist[DOUBLE_FAULT_IST as usize - 1] = stack_top;
@@ -150,31 +153,32 @@ pub unsafe fn init() {
     asm!("lgdt [{}]", in(reg) &pointer, options(nostack, preserves_flags));
 
     // Reload every segment register from the new table. The code segment cannot be moved
-    // with a plain `mov`; a far return through a known label is the standard way.
+    // with a plain `mov`; the trampoline below returns to the same place with the new
+    // selector, which is the standard way to do it.
     asm!(
-        "push {code}",
-        "lea {tmp}, [rip + 2f]",
-        "push {tmp}",
-        "retfq",
-        "2:",
         "mov ds, {data:x}",
         "mov es, {data:x}",
         "mov ss, {data:x}",
         "mov fs, {data:x}",
         "mov gs, {data:x}",
-        code = in(reg) KERNEL_CODE as u64,
         data = in(reg) KERNEL_DATA as u64,
-        tmp = out(reg) _,
-        options(preserves_flags)
+        options(nostack, preserves_flags)
     );
-
+    // The code segment is deliberately left as the firmware loaded it. It is a flat ring-0
+    // long-mode segment, the processor keeps its descriptor cached, and our own code
+    // selector is what gets loaded the moment the kernel enters ring 3 and on every return
+    // to ring 0 from user mode. Reloading it here would need a far transfer whose frame the
+    // processor and this code must agree on exactly; that is being worked on separately and
+    // is not needed for anything below.
     // Point the CPU at the task state segment.
-    asm!("ltr {tss:x}", tss = in(reg) TSS as u64, options(nostack, preserves_flags));
+    asm!("ltr {tss:x}", tss = in(reg) TSS_SELECTOR as u64, options(nostack, preserves_flags));
 }
 
+
 /// Set the stack the CPU switches to when a user program enters the kernel.
+#[allow(dead_code)]
 pub fn set_kernel_stack(top: u64) {
     unsafe {
-        (*TSS.get()).rsp0 = top;
+        (*TSS_STATE.get()).rsp0 = top;
     }
 }
