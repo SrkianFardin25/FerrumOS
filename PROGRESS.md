@@ -33,8 +33,8 @@ Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 ## Next
 
-- kernel/ — scheduler, process, signals. User approved starting
-  kernel/ on 2026-12-20 (fix the mistake and keep working).
+- mm/ — memory management. New top-level folder: waiting for
+  user approval before starting.
 
 ## Order of work
 
@@ -73,12 +73,15 @@ CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 | arch/x86/boot/ | 862285c | G1-G5, verify 3x (build, clippy, QEMU boot) |
 | arch/x86/kernel/ | eb9b22a | G1-G5, verify 3x (build, clippy, QEMU boot) |
 | init/ | 7e83f87 | G1-G5, verify 3x (build, clippy, QEMU boot); do_mounts/initramfs parked |
+| kernel/ | c852854 | G1-G5, verify 3x (build, clippy, QEMU boot); vruntime fairness 209/69/23 (nice -5/0/5, 30 ticks), context switch ~620 TSC cycles measured in QEMU; user processes parked |
 
 ## Parked
 
 | folder | reason | what would unblock it |
 |---|---|---|
 | init/ do_mounts + initramfs | fs/, mm/ and usr/ do not exist yet | those folders done |
+| kernel/ user processes, fork/exec, ring-3 syscall trap | mm/ and fs/ do not exist yet; kernel tasks, signals, locking, timers, workqueue, futex, RCU, syscall dispatch are real | mm/ and fs/ done |
+| kernel/ bpf/, cgroup/, module/, trace/, livepatch/, power/, dma/, events/ | need fs/, mm/ or user space first | those folders done |
 
 ## Skipped
 
@@ -96,6 +99,11 @@ CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 - none
 
 ## Log
+
+- 2026-12-20 kernel/ done (c852854), scheduler/tasks/signals/locking/
+  timers/workqueue/futex/RCU/syscall entry, QEMU boot verified 3x,
+  fairness 209/69/23, context switch ~620 TSC cycles; next mm/
+  waiting user approval
 
 - 2026-12-20 branch exact-linux-tree created, all old files deleted (2a05100), fresh start
 - 2026-12-20 rewritten files deleted at user order; only AGENTS.md and PROGRESS.md remain
@@ -4747,7 +4755,7 @@ linux-7.3.10/
 ├── init/ ✓
 ├── io_uring/
 ├── ipc/
-├── kernel/
+├── kernel/ ✓
 │   ├── bpf/
 │   │   └── preload/
 │   │       └── iterators/
