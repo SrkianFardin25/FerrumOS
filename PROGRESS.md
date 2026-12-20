@@ -4,7 +4,7 @@ STATUS: IN PROGRESS
 
 ## Next
 
-- unit-029 — eventfd (eventfd2, counter read/write, semaphore mode, poll/epoll readiness)
+- unit-030 — timerfd (timerfd_create, timerfd_settime, timerfd_gettime, expiration read, poll/epoll readiness)
 
 ## Done
 
@@ -39,6 +39,7 @@ STATUS: IN PROGRESS
 | unit-026 readiness (poll, ppoll, select, pselect6) | b2391bb | G1-G5 |
 | unit-027 epoll (epoll_create1, epoll_ctl, epoll_wait, epoll_pwait) | 4c42470 | G1-G5 |
 | unit-028 pipe capacity (Linux default 64 KiB, F_GETPIPE_SZ/F_SETPIPE_SZ) | 2b50b2c | G1-G5 |
+| unit-029 eventfd (eventfd/eventfd2, counter, semaphore mode, poll/epoll readiness) | 199b13d | G1-G5 |
 
 ## Parked
 
@@ -73,3 +74,4 @@ STATUS: IN PROGRESS
 - 2026-12-20 unit-026 done, G1-G5 pass, commit b2391bb
 - 2026-12-20 unit-028 done, G1-G5 pass, commit 2b50b2c
 - 2026-12-20 unit-027 done, G1-G5 pass, commit 4c42470
+- 2026-12-20 unit-029 done, G1-G5 pass, commit 199b13d
