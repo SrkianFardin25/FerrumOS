@@ -59,6 +59,10 @@ EXPECTED = [
     "FerrumOS: keyboard IRQ waiting",
     "FerrumOS: keyboard IRQ scancodes x y",
     "unit-011 verified",
+    "FerrumOS: heap allocator Box Vec String OK",
+    "FerrumOS: heap free-list reuse OK",
+    "FerrumOS: heap oversized alloc null OK",
+    "unit-012 verified",
 ]
 
 

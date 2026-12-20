@@ -11,6 +11,9 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::panic::PanicInfo;
 use core::ptr;
@@ -1128,6 +1131,248 @@ fn ps2_keyboard_check() -> bool {
     }
 }
 
+/// Unit-012: heap allocator.
+///
+/// A first-fit free-list allocator over a FerrumOS-managed 256 KiB
+/// heap, exposed through `GlobalAlloc` so `Box`, `Vec` and `String`
+/// work without UEFI pool services. Blocks carry a 16-byte header;
+/// allocation splits a free block when the remainder is usable, and
+/// freeing coalesces neighbouring free blocks. Reference behaviour,
+/// as with Linux kmalloc: returned memory honours the requested
+/// alignment, freed memory is reusable, and an allocation larger
+/// than the heap fails with a null pointer instead of corrupting it.
+const HEAP_SIZE: usize = 256 * 1024;
+const BLOCK_HEADER: usize = 16;
+
+#[repr(align(16))]
+struct HeapStorage([u8; HEAP_SIZE]);
+
+static mut HEAP: HeapStorage = HeapStorage([0; HEAP_SIZE]);
+static HEAP_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static HEAP_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Spinlock guard for the heap; the kernel is single-core here and
+/// interrupt handlers never allocate.
+struct HeapGuard;
+
+impl HeapGuard {
+    fn lock() -> Self {
+        while HEAP_LOCK
+            .compare_exchange_weak(
+                false,
+                true,
+                core::sync::atomic::Ordering::Acquire,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        HeapGuard
+    }
+}
+
+impl Drop for HeapGuard {
+    fn drop(&mut self) {
+        HEAP_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The FerrumOS global allocator.
+struct FerrumAllocator;
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: FerrumAllocator = FerrumAllocator;
+
+fn align_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
+}
+
+impl FerrumAllocator {
+    /// Initialise the heap as one free block. Caller holds the lock.
+    fn ensure_ready(&self) {
+        if !HEAP_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: caller holds HEAP_LOCK, so no concurrent access;
+            // HEAP is a dedicated static that nothing else touches.
+            unsafe {
+                let base = core::ptr::addr_of_mut!(HEAP.0) as *mut usize;
+                base.write(HEAP_SIZE);
+                base.add(1).write(1); // free flag
+            }
+            HEAP_READY.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+// SAFETY: alloc/dealloc maintain the block invariants described on
+// HEAP_SIZE above, under HEAP_LOCK; every returned pointer lies
+// inside HEAP, honours the layout alignment, and dealloc is only
+// called by the alloc crate with pointers this allocator returned.
+unsafe impl GlobalAlloc for FerrumAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() == 0 {
+            return layout.align() as *mut u8;
+        }
+        let _guard = HeapGuard::lock();
+        self.ensure_ready();
+        // SAFETY: lock held; all accesses stay inside HEAP by the
+        // block-size checks below.
+        unsafe {
+            let base = core::ptr::addr_of_mut!(HEAP.0) as *mut u8;
+            let mut offset = 0usize;
+            while offset + BLOCK_HEADER <= HEAP_SIZE {
+                let header = base.add(offset) as *mut usize;
+                let block_size = header.read();
+                let is_free = header.add(1).read() != 0;
+                if block_size == 0 || offset + block_size > HEAP_SIZE {
+                    return ptr::null_mut();
+                }
+                if is_free {
+                    // Header, then a 16-byte metadata slot, then the
+                    // aligned payload; metadata never overlaps header.
+                    let payload_addr = align_up(
+                        base.add(offset + 2 * BLOCK_HEADER) as usize,
+                        layout.align(),
+                    );
+                    let prefix = payload_addr - (base as usize + offset);
+                    let needed = align_up(prefix + layout.size(), 16);
+                    if needed <= block_size {
+                        let used = if block_size - needed >= BLOCK_HEADER + 16 {
+                            let rest = base.add(offset + needed) as *mut usize;
+                            rest.write(block_size - needed);
+                            rest.add(1).write(1);
+                            needed
+                        } else {
+                            block_size
+                        };
+                        header.write(used);
+                        header.add(1).write(0);
+                        // Record block offset and size just before the
+                        // payload so dealloc finds the block even when
+                        // alignment padding was inserted.
+                        let meta = (payload_addr - BLOCK_HEADER) as *mut usize;
+                        meta.write(offset);
+                        meta.add(1).write(used);
+                        return payload_addr as *mut u8;
+                    }
+                }
+                offset += block_size;
+            }
+            ptr::null_mut()
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if layout.size() == 0 || ptr.is_null() {
+            return;
+        }
+        let _guard = HeapGuard::lock();
+        // SAFETY: lock held; ptr came from alloc above, so the
+        // metadata word before it names a block inside HEAP.
+        unsafe {
+            let base = core::ptr::addr_of_mut!(HEAP.0) as *mut u8;
+            let meta = (ptr as usize - BLOCK_HEADER) as *const usize;
+            let offset = meta.read();
+            if offset + BLOCK_HEADER > HEAP_SIZE {
+                return;
+            }
+            let header = base.add(offset) as *mut usize;
+            header.add(1).write(1);
+            // Coalesce adjacent free blocks in one physical scan.
+            let mut scan = 0usize;
+            while scan + BLOCK_HEADER <= HEAP_SIZE {
+                let cur = base.add(scan) as *mut usize;
+                let cur_size = cur.read();
+                if cur_size == 0 || scan + cur_size > HEAP_SIZE {
+                    break;
+                }
+                if cur.add(1).read() != 0 && scan + cur_size < HEAP_SIZE {
+                    let next = base.add(scan + cur_size) as *mut usize;
+                    let next_size = next.read();
+                    if next_size != 0
+                        && scan + cur_size + next_size <= HEAP_SIZE
+                        && next.add(1).read() != 0
+                    {
+                        cur.write(cur_size + next_size);
+                        continue; // retry same block against its new neighbour
+                    }
+                }
+                scan += cur_size;
+            }
+        }
+    }
+}
+
+/// Unit-012 check: Box/Vec/String on the FerrumOS heap, alignment,
+/// free-list reuse, and oversized allocation failing cleanly.
+fn heap_check() -> bool {
+    // Box, Vec and String through the global allocator.
+    let boxed = alloc::boxed::Box::new(0xFE44_0000_1234_5678u64);
+    let mut vec: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    for i in 0..1000u32 {
+        vec.push(i);
+    }
+    let sum: u32 = vec.iter().sum();
+    let mut text = alloc::string::String::from("Ferrum");
+    text.push_str("OS");
+    if *boxed != 0xFE44_0000_1234_5678 || sum != 499_500 || text != "FerrumOS" {
+        serial_write("FerrumOS: heap Box Vec String mismatch\n");
+        return false;
+    }
+    serial_write("FerrumOS: heap allocator Box Vec String OK\n");
+    drop(boxed);
+    drop(vec);
+    drop(text);
+
+    // Raw allocation: 64-byte alignment, pattern, free, reuse.
+    // SAFETY: layouts are valid; pointers are checked for null and
+    // freed exactly once with the same layout.
+    unsafe {
+        let layout = match Layout::from_size_align(100, 64) {
+            Ok(layout) => layout,
+            Err(_) => return false,
+        };
+        let first = GLOBAL_ALLOCATOR.alloc(layout);
+        if first.is_null() || !(first as usize).is_multiple_of(64) {
+            serial_write("FerrumOS: heap aligned alloc failed\n");
+            return false;
+        }
+        for i in 0..100 {
+            first.add(i).write((i as u8) ^ 0x5A);
+        }
+        let mut pattern_ok = true;
+        for i in 0..100 {
+            if first.add(i).read() != (i as u8) ^ 0x5A {
+                pattern_ok = false;
+            }
+        }
+        GLOBAL_ALLOCATOR.dealloc(first, layout);
+        let second = GLOBAL_ALLOCATOR.alloc(layout);
+        let reused = second == first;
+        if !second.is_null() {
+            GLOBAL_ALLOCATOR.dealloc(second, layout);
+        }
+        if !pattern_ok || !reused {
+            serial_write("FerrumOS: heap free-list reuse failed\n");
+            return false;
+        }
+        serial_write("FerrumOS: heap free-list reuse OK\n");
+
+        // Oversized allocation must fail with null, not corrupt.
+        let huge = match Layout::from_size_align(HEAP_SIZE + 4096, 16) {
+            Ok(layout) => layout,
+            Err(_) => return false,
+        };
+        if !GLOBAL_ALLOCATOR.alloc(huge).is_null() {
+            serial_write("FerrumOS: heap oversized alloc not null\n");
+            return false;
+        }
+        serial_write("FerrumOS: heap oversized alloc null OK\n");
+    }
+    serial_write("FerrumOS: unit-012 verified\n");
+    true
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -1218,6 +1463,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !ps2_keyboard_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !heap_check() {
         debug_exit(0x11);
         halt_loop()
     }
