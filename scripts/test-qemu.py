@@ -80,16 +80,30 @@ EXPECTED = [
     "FerrumOS: virtio-blk read sector 100 OK",
     "FerrumOS: virtio-blk sector addressing OK",
     "unit-015 verified",
+    "FerrumOS: diskfs mounted OK",
+    "FerrumOS: diskfs files: persist.txt boot.txt",
+    "FerrumOS: diskfs read persist.txt OK",
+    "FerrumOS: diskfs checksum OK",
+    "unit-016 verified",
+]
+
+# First boot on a fresh disk: the filesystem is formatted.
+EXPECTED_BOOT1 = [
+    "FerrumOS: diskfs formatted OK",
+    "FerrumOS: diskfs write persist.txt OK",
+    "FerrumOS: diskfs first boot files written OK",
+]
+
+# Second boot on the same disk image: files written by the first
+# boot must still be there, and the persistent boot counter moves.
+EXPECTED_BOOT2 = [
+    "FerrumOS: diskfs persist across reboot OK",
+    "FerrumOS: diskfs boot count 2 OK",
 ]
 
 
-def main():
-    if not os.path.isfile(EFI_IMAGE):
-        print("Kernel image not found. Run scripts/build.sh first.", file=sys.stderr)
-        return 1
-    if not os.path.isfile(OVMF_CODE):
-        print(f"OVMF firmware not found at {OVMF_CODE}", file=sys.stderr)
-        return 1
+def run_boot(label, disk_img):
+    """Boot once against disk_img; return (exit status, serial log, screenshot ok)."""
 
     os.makedirs(os.path.join(ESP_DIR, "EFI/BOOT"), exist_ok=True)
     shutil.copy(EFI_IMAGE, os.path.join(ESP_DIR, "EFI/BOOT/BOOTX64.EFI"))
@@ -98,10 +112,6 @@ def main():
         os.unlink(MONITOR_SOCK)
     if os.path.exists(SERIAL_LOG):
         os.unlink(SERIAL_LOG)
-    # Fresh 4 MiB raw disk for the virtio-blk driver (8192 sectors).
-    disk_img = os.path.join(ROOT, "target/disk.img")
-    with open(disk_img, "wb") as f:
-        f.truncate(4 * 1024 * 1024)
 
     proc = subprocess.Popen([
         "qemu-system-x86_64",
@@ -195,7 +205,7 @@ def main():
             proc.kill()
         proc.wait()
 
-    print("--- Serial log ---")
+    print(f"--- Serial log ({label}) ---")
     log = ""
     if os.path.exists(SERIAL_LOG):
         with open(SERIAL_LOG, errors="replace") as f:
@@ -205,18 +215,47 @@ def main():
     print(f"QEMU exit status: {proc.returncode}")
     print(f"Keys sent by harness: {sent_keys}")
 
-    if proc.returncode != 33:
-        print("FAIL: kernel did not signal success", file=sys.stderr)
-        return 1
-    for marker in EXPECTED:
-        if marker not in log:
-            print(f"FAIL: marker not in serial log: {marker}", file=sys.stderr)
-            return 1
     shot = os.path.join(ROOT, "target/desktop.ppm")
-    if not took_screenshot or not os.path.isfile(shot) or os.path.getsize(shot) < 10000:
-        print("FAIL: desktop screenshot missing or too small", file=sys.stderr)
+    screenshot_ok = (
+        took_screenshot and os.path.isfile(shot) and os.path.getsize(shot) >= 10000)
+    if screenshot_ok:
+        print(f"Desktop screenshot: {shot} ({os.path.getsize(shot)} bytes)")
+    return proc.returncode, log, screenshot_ok
+
+
+def main():
+    if not os.path.isfile(EFI_IMAGE):
+        print("Kernel image not found. Run scripts/build.sh first.", file=sys.stderr)
         return 1
-    print(f"Desktop screenshot: {shot} ({os.path.getsize(shot)} bytes)")
+    if not os.path.isfile(OVMF_CODE):
+        print(f"OVMF firmware not found at {OVMF_CODE}", file=sys.stderr)
+        return 1
+
+    # Fresh 4 MiB raw disk for the virtio-blk driver (8192 sectors).
+    # Boot 1 formats the disk filesystem on it; boot 2 reuses the
+    # exact same image, so unit-016 persistence is proven for real.
+    disk_img = os.path.join(ROOT, "target/disk.img")
+    with open(disk_img, "wb") as f:
+        f.truncate(4 * 1024 * 1024)
+
+    for label, extra in (("boot1", EXPECTED_BOOT1), ("boot2", EXPECTED_BOOT2)):
+        returncode, log, screenshot_ok = run_boot(label, disk_img)
+        if returncode != 33:
+            print(f"FAIL ({label}): kernel did not signal success", file=sys.stderr)
+            return 1
+        for marker in EXPECTED + extra:
+            if marker not in log:
+                print(f"FAIL ({label}): marker not in serial log: {marker}",
+                      file=sys.stderr)
+                return 1
+        if label == "boot2" and "diskfs formatted" in log:
+            print("FAIL (boot2): filesystem was reformatted, not persisted",
+                  file=sys.stderr)
+            return 1
+        if not screenshot_ok:
+            print(f"FAIL ({label}): desktop screenshot missing or too small",
+                  file=sys.stderr)
+            return 1
     print("PASS: FerrumOS milestones verified")
     return 0
 

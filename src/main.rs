@@ -2473,17 +2473,15 @@ fn blk_pattern_matches(seed: u8) -> bool {
 
 /// Unit-015 check: write two different patterns to two sectors,
 /// read both back, and confirm each sector kept its own data.
-fn virtio_blk_check() -> bool {
-    let mut disk = match virtio_blk_init() {
-        Some(disk) => disk,
-        None => return false,
-    };
+/// Returns the initialised disk so unit-016 can build on it.
+fn virtio_blk_check() -> Option<VirtioBlk> {
+    let mut disk = virtio_blk_init()?;
 
     // Write pattern A to sector 100.
     blk_fill_pattern(0x3C);
     if !disk.submit(true, 100) {
         serial_write("FerrumOS: virtio-blk write sector 100 failed\n");
-        return false;
+        return None;
     }
     serial_write("FerrumOS: virtio-blk write sector 100 OK\n");
 
@@ -2491,14 +2489,14 @@ fn virtio_blk_check() -> bool {
     blk_fill_pattern(0xA5);
     if !disk.submit(true, 101) {
         serial_write("FerrumOS: virtio-blk write sector 101 failed\n");
-        return false;
+        return None;
     }
 
     // Read sector 100 back into a cleared buffer: must be pattern A.
     blk_fill_pattern(0x00);
     if !disk.submit(false, 100) || !blk_pattern_matches(0x3C) {
         serial_write("FerrumOS: virtio-blk read sector 100 mismatch\n");
-        return false;
+        return None;
     }
     serial_write("FerrumOS: virtio-blk read sector 100 OK\n");
 
@@ -2507,10 +2505,272 @@ fn virtio_blk_check() -> bool {
     blk_fill_pattern(0x00);
     if !disk.submit(false, 101) || !blk_pattern_matches(0xA5) {
         serial_write("FerrumOS: virtio-blk read sector 101 mismatch\n");
-        return false;
+        return None;
     }
     serial_write("FerrumOS: virtio-blk sector addressing OK\n");
     serial_write("FerrumOS: unit-015 verified\n");
+    Some(disk)
+}
+
+/// Unit-016: disk filesystem — files persist on disk across reboot.
+///
+/// A small on-disk filesystem on top of the unit-015 virtio-blk
+/// driver, following the same shape as a Linux filesystem: a
+/// superblock (sector 200, magic + version + boot count + file
+/// count + checksum), a directory sector (201, fixed 32-byte
+/// entries: name, size, first data sector, content checksum), and
+/// one data sector per file (202, 203). On a blank disk the
+/// filesystem is formatted — data and directory first, superblock
+/// last, so a crash mid-format never leaves a valid-looking
+/// superblock pointing at unwritten files. On later boots the
+/// superblock is validated, the files are read back from disk and
+/// checked byte for byte and by checksum, and the boot counter in
+/// the superblock is incremented and written back, proving the
+/// state really survived the reboot.
+const DISKFS_SUPER_SECTOR: u64 = 200;
+const DISKFS_DIR_SECTOR: u64 = 201;
+const DISKFS_MAGIC: &[u8; 8] = b"FERRUMFS";
+const DISKFS_VERSION: u32 = 1;
+const DISKFS_FILE_COUNT: u32 = 2;
+const DISKFS_PERSIST_NAME: &[u8] = b"persist.txt";
+const DISKFS_PERSIST_DATA: &[u8] = b"FerrumOS disk file survives reboot\n";
+const DISKFS_PERSIST_SECTOR: u64 = 202;
+const DISKFS_BOOT_NAME: &[u8] = b"boot.txt";
+const DISKFS_BOOT_DATA: &[u8] = b"FerrumOS on disk\n";
+const DISKFS_BOOT_SECTOR: u64 = 203;
+
+/// FNV-1a checksum, as used for superblock and file contents.
+fn diskfs_checksum(data: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in data {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Read a little-endian u32 from a sector buffer.
+fn diskfs_get_u32(buf: &[u8; BLK_SECTOR_SIZE], offset: usize) -> u32 {
+    u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+}
+
+/// Write a little-endian u32 into a sector buffer.
+fn diskfs_put_u32(buf: &mut [u8; BLK_SECTOR_SIZE], offset: usize, value: u32) {
+    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Read one sector into `buf` through the shared BLK_DATA buffer.
+fn diskfs_read_sector(disk: &mut VirtioBlk, sector: u64, buf: &mut [u8; BLK_SECTOR_SIZE]) -> bool {
+    blk_fill_pattern(0x00);
+    if !disk.submit(false, sector) {
+        return false;
+    }
+    // SAFETY: BLK_DATA is a FerrumOS static and no request is in
+    // flight after submit returns, so copying it out is safe.
+    unsafe {
+        let data = core::ptr::addr_of!(BLK_DATA.0) as *const u8;
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *slot = data.add(i).read_volatile();
+        }
+    }
+    true
+}
+
+/// Write `buf` to one sector through the shared BLK_DATA buffer.
+fn diskfs_write_sector(disk: &mut VirtioBlk, sector: u64, buf: &[u8; BLK_SECTOR_SIZE]) -> bool {
+    // SAFETY: BLK_DATA is a FerrumOS static and no request is in
+    // flight before submit is called, so filling it is safe.
+    unsafe {
+        let data = core::ptr::addr_of_mut!(BLK_DATA.0) as *mut u8;
+        for (i, &byte) in buf.iter().enumerate() {
+            data.add(i).write_volatile(byte);
+        }
+    }
+    disk.submit(true, sector)
+}
+
+/// Build a superblock sector for the given boot count.
+fn diskfs_superblock(boot_count: u32) -> [u8; BLK_SECTOR_SIZE] {
+    let mut buf = [0u8; BLK_SECTOR_SIZE];
+    buf[0..8].copy_from_slice(DISKFS_MAGIC);
+    diskfs_put_u32(&mut buf, 8, DISKFS_VERSION);
+    diskfs_put_u32(&mut buf, 12, boot_count);
+    diskfs_put_u32(&mut buf, 16, DISKFS_FILE_COUNT);
+    let checksum = diskfs_checksum(&buf[0..20]);
+    diskfs_put_u32(&mut buf, 20, checksum);
+    buf
+}
+
+/// Build one 32-byte directory entry inside `buf` at `offset`.
+fn diskfs_dir_entry(
+    buf: &mut [u8; BLK_SECTOR_SIZE],
+    offset: usize,
+    name: &[u8],
+    data: &[u8],
+    sector: u64,
+) {
+    buf[offset..offset + name.len()].copy_from_slice(name);
+    diskfs_put_u32(buf, offset + 16, data.len() as u32);
+    diskfs_put_u32(buf, offset + 20, sector as u32);
+    diskfs_put_u32(buf, offset + 24, diskfs_checksum(data));
+}
+
+/// True when the directory entry at `offset` names `name` and
+/// points at `sector` with the size and checksum of `data`.
+fn diskfs_entry_matches(
+    buf: &[u8; BLK_SECTOR_SIZE],
+    offset: usize,
+    name: &[u8],
+    data: &[u8],
+    sector: u64,
+) -> bool {
+    if &buf[offset..offset + name.len()] != name || buf[offset + name.len()] != 0 {
+        return false;
+    }
+    diskfs_get_u32(buf, offset + 16) == data.len() as u32
+        && diskfs_get_u32(buf, offset + 20) == sector as u32
+        && diskfs_get_u32(buf, offset + 24) == diskfs_checksum(data)
+}
+
+/// Unit-016 check: format a blank disk, or on a later boot mount
+/// the existing filesystem, verify both files byte for byte from
+/// disk, and bump the persistent boot counter.
+fn diskfs_check(disk: &mut VirtioBlk) -> bool {
+    let mut super_buf = [0u8; BLK_SECTOR_SIZE];
+    if !diskfs_read_sector(disk, DISKFS_SUPER_SECTOR, &mut super_buf) {
+        serial_write("FerrumOS: diskfs superblock read failed\n");
+        return false;
+    }
+    let existing = &super_buf[0..8] == DISKFS_MAGIC;
+    let mut boot_count = 1u32;
+    if existing {
+        // Mount: validate version, file count and superblock checksum.
+        if diskfs_get_u32(&super_buf, 8) != DISKFS_VERSION
+            || diskfs_get_u32(&super_buf, 16) != DISKFS_FILE_COUNT
+            || diskfs_get_u32(&super_buf, 20) != diskfs_checksum(&super_buf[0..20])
+        {
+            serial_write("FerrumOS: diskfs superblock invalid\n");
+            return false;
+        }
+        boot_count = diskfs_get_u32(&super_buf, 12);
+    } else {
+        // Format: file data first, then directory, superblock last.
+        let mut data_buf = [0u8; BLK_SECTOR_SIZE];
+        data_buf[0..DISKFS_PERSIST_DATA.len()].copy_from_slice(DISKFS_PERSIST_DATA);
+        if !diskfs_write_sector(disk, DISKFS_PERSIST_SECTOR, &data_buf) {
+            serial_write("FerrumOS: diskfs write persist.txt failed\n");
+            return false;
+        }
+        let mut data_buf = [0u8; BLK_SECTOR_SIZE];
+        data_buf[0..DISKFS_BOOT_DATA.len()].copy_from_slice(DISKFS_BOOT_DATA);
+        if !diskfs_write_sector(disk, DISKFS_BOOT_SECTOR, &data_buf) {
+            serial_write("FerrumOS: diskfs write boot.txt failed\n");
+            return false;
+        }
+        let mut dir_buf = [0u8; BLK_SECTOR_SIZE];
+        diskfs_dir_entry(
+            &mut dir_buf,
+            0,
+            DISKFS_PERSIST_NAME,
+            DISKFS_PERSIST_DATA,
+            DISKFS_PERSIST_SECTOR,
+        );
+        diskfs_dir_entry(
+            &mut dir_buf,
+            32,
+            DISKFS_BOOT_NAME,
+            DISKFS_BOOT_DATA,
+            DISKFS_BOOT_SECTOR,
+        );
+        if !diskfs_write_sector(disk, DISKFS_DIR_SECTOR, &dir_buf) {
+            serial_write("FerrumOS: diskfs directory write failed\n");
+            return false;
+        }
+        if !diskfs_write_sector(disk, DISKFS_SUPER_SECTOR, &diskfs_superblock(1)) {
+            serial_write("FerrumOS: diskfs superblock write failed\n");
+            return false;
+        }
+        serial_write("FerrumOS: diskfs formatted OK\n");
+        serial_write("FerrumOS: diskfs write persist.txt OK\n");
+    }
+    serial_write("FerrumOS: diskfs mounted OK\n");
+
+    // Read the directory back from disk and check both entries.
+    let mut dir_buf = [0u8; BLK_SECTOR_SIZE];
+    if !diskfs_read_sector(disk, DISKFS_DIR_SECTOR, &mut dir_buf)
+        || !diskfs_entry_matches(
+            &dir_buf,
+            0,
+            DISKFS_PERSIST_NAME,
+            DISKFS_PERSIST_DATA,
+            DISKFS_PERSIST_SECTOR,
+        )
+        || !diskfs_entry_matches(
+            &dir_buf,
+            32,
+            DISKFS_BOOT_NAME,
+            DISKFS_BOOT_DATA,
+            DISKFS_BOOT_SECTOR,
+        )
+    {
+        serial_write("FerrumOS: diskfs directory mismatch\n");
+        return false;
+    }
+    serial_write("FerrumOS: diskfs files: persist.txt boot.txt\n");
+
+    // Read both files back from their data sectors: exact bytes
+    // and matching checksums, the same check a Linux filesystem
+    // read would have to pass after a reboot.
+    let mut file_buf = [0u8; BLK_SECTOR_SIZE];
+    if !diskfs_read_sector(disk, DISKFS_PERSIST_SECTOR, &mut file_buf)
+        || &file_buf[0..DISKFS_PERSIST_DATA.len()] != DISKFS_PERSIST_DATA
+    {
+        serial_write("FerrumOS: diskfs read persist.txt mismatch\n");
+        return false;
+    }
+    serial_write("FerrumOS: diskfs read persist.txt OK\n");
+    if diskfs_checksum(&file_buf[0..DISKFS_PERSIST_DATA.len()])
+        != diskfs_get_u32(&dir_buf, 24)
+    {
+        serial_write("FerrumOS: diskfs checksum mismatch\n");
+        return false;
+    }
+    let mut file_buf = [0u8; BLK_SECTOR_SIZE];
+    if !diskfs_read_sector(disk, DISKFS_BOOT_SECTOR, &mut file_buf)
+        || &file_buf[0..DISKFS_BOOT_DATA.len()] != DISKFS_BOOT_DATA
+        || diskfs_checksum(&file_buf[0..DISKFS_BOOT_DATA.len()])
+            != diskfs_get_u32(&dir_buf, 32 + 24)
+    {
+        serial_write("FerrumOS: diskfs read boot.txt mismatch\n");
+        return false;
+    }
+    serial_write("FerrumOS: diskfs checksum OK\n");
+
+    if existing {
+        // The files above were written by a previous boot and read
+        // back unchanged: persistence across reboot is proven.
+        // Bump the persistent boot counter and read it back.
+        boot_count += 1;
+        if !diskfs_write_sector(disk, DISKFS_SUPER_SECTOR, &diskfs_superblock(boot_count)) {
+            serial_write("FerrumOS: diskfs boot count write failed\n");
+            return false;
+        }
+        let mut verify_buf = [0u8; BLK_SECTOR_SIZE];
+        if !diskfs_read_sector(disk, DISKFS_SUPER_SECTOR, &mut verify_buf)
+            || diskfs_get_u32(&verify_buf, 12) != boot_count
+            || diskfs_get_u32(&verify_buf, 20) != diskfs_checksum(&verify_buf[0..20])
+        {
+            serial_write("FerrumOS: diskfs boot count mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: diskfs persist across reboot OK\n");
+        serial_write("FerrumOS: diskfs boot count ");
+        serial_write_u64(boot_count as u64);
+        serial_write(" OK\n");
+    } else {
+        serial_write("FerrumOS: diskfs first boot files written OK\n");
+    }
+    serial_write("FerrumOS: unit-016 verified\n");
     true
 }
 
@@ -2619,7 +2879,14 @@ pub extern "efiapi" fn efi_main(
         debug_exit(0x11);
         halt_loop()
     }
-    if !virtio_blk_check() {
+    let mut disk = match virtio_blk_check() {
+        Some(disk) => disk,
+        None => {
+            debug_exit(0x11);
+            halt_loop()
+        }
+    };
+    if !diskfs_check(&mut disk) {
         debug_exit(0x11);
         halt_loop()
     }
