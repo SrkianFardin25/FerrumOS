@@ -202,6 +202,10 @@ EXPECTED = [
     "FerrumOS: inotify events overflow OK",
     "FerrumOS: inotify ring3 filesystem OK",
     "unit-032 verified",
+    "FerrumOS: memfd create seals OK",
+    "FerrumOS: memfd read write truncate OK",
+    "FerrumOS: memfd ring3 anonymous file OK",
+    "unit-033 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
