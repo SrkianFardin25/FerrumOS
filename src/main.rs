@@ -746,6 +746,13 @@ fn network_check() -> bool {
     ok
 }
 
+/// Framebuffer captured from GOP before ExitBootServices, so the
+/// unit-019 window manager can keep drawing after firmware is gone.
+static mut FB_BASE: u64 = 0;
+static mut FB_WIDTH: usize = 0;
+static mut FB_HEIGHT: usize = 0;
+static mut FB_STRIDE: usize = 0;
+
 /// Milestone 9: draw the FerrumOS desktop on the framebuffer.
 ///
 /// Background, top bar, a window and a dock are drawn pixel by pixel
@@ -782,6 +789,12 @@ fn desktop_check(system_table: *mut EfiSystemTable) -> bool {
             serial_write("FerrumOS: framebuffer missing\n");
             return false;
         }
+        // SAFETY: single-threaded boot code; these statics are only
+        // read later by the window manager after ExitBootServices.
+        core::ptr::addr_of_mut!(FB_BASE).write_volatile((*mode).frame_buffer_base);
+        core::ptr::addr_of_mut!(FB_WIDTH).write_volatile(width);
+        core::ptr::addr_of_mut!(FB_HEIGHT).write_volatile(height);
+        core::ptr::addr_of_mut!(FB_STRIDE).write_volatile(stride);
         serial_write("FerrumOS: framebuffer ");
         serial_write_u64(width as u64);
         serial_write("x");
@@ -3735,6 +3748,304 @@ fn tcp_check(net: &mut VirtioNet, gateway_mac: [u8; 6]) -> bool {
     false
 }
 
+
+/// Unit-019: window manager + first apps.
+///
+/// A small compositor in the spirit of X11/Wayland window managers:
+/// three app windows (Terminal, Files, Clock) are stacked in z-order,
+/// focusing a window raises it above the others and recolours its
+/// title bar, moving a window is clamped so it can never leave the
+/// work area (below the top bar, above the dock), closing a window
+/// reveals whatever was underneath, and a hit test picks the topmost
+/// window at a point. Every operation repaints the whole desktop
+/// (damage repair) and is verified by reading pixels back from the
+/// real framebuffer captured before ExitBootServices, so a stale or
+/// mis-stacked window fails the unit instead of passing silently.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WmApp {
+    Terminal,
+    Files,
+    Clock,
+}
+
+#[derive(Clone, Copy)]
+struct WmWindow {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    app: WmApp,
+    open: bool,
+}
+
+struct WindowManager {
+    windows: [WmWindow; 3],
+    /// Window indices from bottom to top of the stack.
+    order: [usize; 3],
+    focused: usize,
+}
+
+const WM_BG: u32 = 0x0020_4030;
+const WM_BAR: u32 = 0x0010_2018;
+const WM_TITLE_FOCUSED: u32 = 0x00E0_8020;
+const WM_TITLE_UNFOCUSED: u32 = 0x0060_6060;
+const WM_CLOSE: u32 = 0x00C0_3030;
+const WM_TERMINAL_BODY: u32 = 0x0018_1818;
+const WM_FILES_BODY: u32 = 0x00F6_F0E0;
+const WM_CLOCK_BODY: u32 = 0x0020_6080;
+const WM_TOP_BAR: usize = 32;
+const WM_DOCK: usize = 64;
+const WM_TITLE_H: usize = 28;
+
+impl WindowManager {
+    fn new() -> Self {
+        WindowManager {
+            windows: [
+                WmWindow { x: 80, y: 80, w: 520, h: 320, app: WmApp::Terminal, open: true },
+                WmWindow { x: 420, y: 180, w: 520, h: 320, app: WmApp::Files, open: true },
+                WmWindow { x: 760, y: 90, w: 360, h: 260, app: WmApp::Clock, open: true },
+            ],
+            order: [0, 1, 2],
+            focused: 2,
+        }
+    }
+
+    /// Focus a window and raise it to the top of the stack.
+    fn focus_raise(&mut self, index: usize) {
+        let mut next = [0usize; 3];
+        let mut slot = 0;
+        for &entry in self.order.iter() {
+            if entry != index {
+                next[slot] = entry;
+                slot += 1;
+            }
+        }
+        next[2] = index;
+        self.order = next;
+        self.focused = index;
+    }
+
+    /// Move a window by a delta, clamped inside the work area.
+    fn move_window(&mut self, index: usize, dx: i32, dy: i32, screen_w: usize, screen_h: usize) {
+        let win = &mut self.windows[index];
+        let max_x = screen_w.saturating_sub(win.w) as i32;
+        let max_y = screen_h.saturating_sub(WM_DOCK + win.h) as i32;
+        win.x = (win.x as i32 + dx).clamp(0, max_x) as usize;
+        win.y = (win.y as i32 + dy).clamp(WM_TOP_BAR as i32, max_y) as usize;
+    }
+
+    /// Close a window; focus falls to the topmost remaining window.
+    fn close(&mut self, index: usize) {
+        self.windows[index].open = false;
+        for &entry in self.order.iter().rev() {
+            if self.windows[entry].open {
+                self.focused = entry;
+                break;
+            }
+        }
+    }
+
+    /// Topmost open window containing a point, if any.
+    fn hit_test(&self, x: usize, y: usize) -> Option<usize> {
+        for &entry in self.order.iter().rev() {
+            let win = &self.windows[entry];
+            if win.open && x >= win.x && x < win.x + win.w && y >= win.y && y < win.y + win.h {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Repaint the desktop: background, bars, then windows bottom-up.
+    ///
+    /// # Safety
+    /// `fb` must be the framebuffer base with `stride` pixels per
+    /// scan line and at least `screen_w` x `screen_h` visible pixels.
+    unsafe fn draw(&self, fb: *mut u32, stride: usize, screen_w: usize, screen_h: usize) {
+        // SAFETY: every fill is clipped to the screen bounds below,
+        // and the caller guarantees the framebuffer geometry.
+        unsafe {
+            let fill = |x0: usize, y0: usize, w: usize, h: usize, colour: u32| {
+                for y in y0..core::cmp::min(y0 + h, screen_h) {
+                    for x in x0..core::cmp::min(x0 + w, screen_w) {
+                        fb.add(y * stride + x).write_volatile(colour);
+                    }
+                }
+            };
+            fill(0, 0, screen_w, screen_h, WM_BG);
+            fill(0, 0, screen_w, WM_TOP_BAR, WM_BAR);
+            fill(screen_w / 3, screen_h - 56, screen_w / 3, 40, WM_BAR);
+            for &entry in self.order.iter() {
+                let win = &self.windows[entry];
+                if !win.open {
+                    continue;
+                }
+                let body = match win.app {
+                    WmApp::Terminal => WM_TERMINAL_BODY,
+                    WmApp::Files => WM_FILES_BODY,
+                    WmApp::Clock => WM_CLOCK_BODY,
+                };
+                fill(win.x, win.y, win.w, win.h, body);
+                let title = if entry == self.focused {
+                    WM_TITLE_FOCUSED
+                } else {
+                    WM_TITLE_UNFOCUSED
+                };
+                fill(win.x, win.y, win.w, WM_TITLE_H, title);
+                // Close box at the right end of the title bar.
+                fill(win.x + win.w - 24, win.y + 6, 16, 16, WM_CLOSE);
+                // First app content, distinct per app.
+                match win.app {
+                    WmApp::Terminal => {
+                        // Prompt lines.
+                        for row in 0..4 {
+                            fill(win.x + 20, win.y + 52 + row * 28, 220 - row * 30, 10, 0x0040_C060);
+                        }
+                    }
+                    WmApp::Files => {
+                        // File rows with an accent icon block.
+                        for row in 0..4 {
+                            fill(win.x + 20, win.y + 52 + row * 36, 28, 24, WM_TITLE_FOCUSED);
+                            fill(win.x + 64, win.y + 58 + row * 36, 260, 12, 0x0090_9088);
+                        }
+                    }
+                    WmApp::Clock => {
+                        // Clock face and hands.
+                        fill(win.x + 110, win.y + 60, 140, 140, 0x00F6_F0E0);
+                        fill(win.x + 176, win.y + 80, 8, 52, WM_BAR);
+                        fill(win.x + 180, win.y + 126, 44, 8, WM_BAR);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Unit-019 check: create, focus/raise, move, close and reopen app
+/// windows on the real framebuffer, verifying pixels after each step.
+fn window_manager_check() -> bool {
+    // SAFETY: FB_* were written by desktop_check before
+    // ExitBootServices; interrupts are off and this runs
+    // single-threaded. The framebuffer lies in the identity-mapped
+    // first 4 GiB (checked below), so its address is directly usable
+    // under FerrumOS's own page tables.
+    unsafe {
+        let base = core::ptr::addr_of!(FB_BASE).read_volatile();
+        let width = core::ptr::addr_of!(FB_WIDTH).read_volatile();
+        let height = core::ptr::addr_of!(FB_HEIGHT).read_volatile();
+        let stride = core::ptr::addr_of!(FB_STRIDE).read_volatile();
+        if base == 0 || base >= 4 * 1024 * 1024 * 1024 || width < 1200 || height < 700 || stride < width {
+            serial_write("FerrumOS: wm framebuffer unavailable\n");
+            return false;
+        }
+        let fb = base as *mut u32;
+        let pixel = |x: usize, y: usize| fb.add(y * stride + x).read_volatile();
+
+        let mut wm = WindowManager::new();
+        wm.draw(fb, stride, width, height);
+        // Each app body is visible where nothing overlaps it, and the
+        // overlap of Terminal/Files shows Files (it starts on top).
+        if pixel(100, 150) != WM_TERMINAL_BODY
+            || pixel(700, 300) != WM_FILES_BODY
+            || pixel(900, 300) != WM_CLOCK_BODY
+            || pixel(500, 300) != WM_FILES_BODY
+            || wm.hit_test(500, 300) != Some(1)
+            || pixel(780, 100) != WM_TITLE_FOCUSED
+        {
+            serial_write("FerrumOS: wm initial windows mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: wm windows terminal files clock OK\n");
+
+        // Focus Terminal: it raises above Files, its title turns
+        // focused-orange, the overlap now shows Terminal, and the
+        // hit test agrees with the new stacking order.
+        wm.focus_raise(0);
+        wm.draw(fb, stride, width, height);
+        if wm.order != [1, 2, 0]
+            || wm.focused != 0
+            || pixel(100, 90) != WM_TITLE_FOCUSED
+            || pixel(500, 300) != WM_TERMINAL_BODY
+            || wm.hit_test(500, 300) != Some(0)
+            || pixel(780, 100) != WM_TITLE_UNFOCUSED
+        {
+            serial_write("FerrumOS: wm focus and raise mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: wm focus and raise OK\n");
+
+        // A huge drag is clamped to the work area, never off-screen.
+        wm.move_window(0, 100_000, 100_000, width, height);
+        if wm.windows[0].x != width - 520 || wm.windows[0].y != height - WM_DOCK - 320 {
+            serial_write("FerrumOS: wm move clamp mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: wm move clamped OK\n");
+
+        // Move to a normal place: repaint must restore the desktop
+        // where the window used to be and draw it at the new place.
+        let dx = 140 - wm.windows[0].x as i32;
+        let dy = 120 - wm.windows[0].y as i32;
+        wm.move_window(0, dx, dy, width, height);
+        wm.draw(fb, stride, width, height);
+        if wm.windows[0].x != 140
+            || wm.windows[0].y != 120
+            || pixel(90, 90) != WM_BG
+            || pixel(160, 130) != WM_TITLE_FOCUSED
+            || pixel(600, 200) != WM_TERMINAL_BODY
+        {
+            serial_write("FerrumOS: wm repaint after move mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: wm repaint after move OK\n");
+
+        // Closing Clock reveals the desktop underneath it.
+        wm.close(2);
+        wm.draw(fb, stride, width, height);
+        if pixel(1000, 200) != WM_BG || wm.hit_test(1000, 200).is_some() {
+            serial_write("FerrumOS: wm close reveal mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: wm close and reveal OK\n");
+
+        // Reopen Clock focused on top for the final desktop.
+        wm.windows[2].open = true;
+        wm.focus_raise(2);
+        wm.draw(fb, stride, width, height);
+        if pixel(900, 300) != WM_CLOCK_BODY
+            || pixel(780, 100) != WM_TITLE_FOCUSED
+            || pixel(160, 130) != WM_TITLE_UNFOCUSED
+            || pixel(900, 450) != WM_FILES_BODY
+        {
+            serial_write("FerrumOS: wm reopen mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: wm reopen OK\n");
+        serial_write("FerrumOS: wm desktop drawn\n");
+
+        // Hold the final desktop for the harness screenshot: 100 PIT
+        // ticks at 100 Hz is about one second.
+        let start = core::ptr::addr_of!(ferrum_timer_ticks).read_volatile();
+        asm!("sti", options(nomem, nostack));
+        let mut spins: u64 = 0;
+        loop {
+            let ticks = core::ptr::addr_of!(ferrum_timer_ticks).read_volatile();
+            if ticks.wrapping_sub(start) >= 100 {
+                break;
+            }
+            asm!("hlt", options(nomem, nostack));
+            spins += 1;
+            if spins > 1_000_000 {
+                break;
+            }
+        }
+        asm!("cli", options(nomem, nostack));
+
+        serial_write("FerrumOS: unit-019 verified\n");
+        true
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -3852,6 +4163,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !virtio_net_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !window_manager_check() {
         debug_exit(0x11);
         halt_loop()
     }

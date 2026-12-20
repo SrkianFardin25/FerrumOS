@@ -103,6 +103,14 @@ EXPECTED = [
     "FerrumOS: TCP FIN sent OK",
     "FerrumOS: TCP close complete OK",
     "unit-018 verified",
+    "FerrumOS: wm windows terminal files clock OK",
+    "FerrumOS: wm focus and raise OK",
+    "FerrumOS: wm move clamped OK",
+    "FerrumOS: wm repaint after move OK",
+    "FerrumOS: wm close and reveal OK",
+    "FerrumOS: wm reopen OK",
+    "FerrumOS: wm desktop drawn",
+    "unit-019 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.
@@ -203,6 +211,7 @@ def run_boot(label, disk_img):
     sent_keys = False
     sent_shell = False
     took_screenshot = False
+    took_wm_screenshot = False
     sent_irq_keys = False
     try:
         while time.time() < deadline:
@@ -255,6 +264,19 @@ def run_boot(label, disk_img):
                 except OSError:
                     pass
                 time.sleep(0.5)
+            elif not took_wm_screenshot and "wm desktop drawn" in log and os.path.exists(MONITOR_SOCK):
+                try:
+                    with socket.socket(socket.AF_UNIX) as mon:
+                        mon.settimeout(2)
+                        mon.connect(MONITOR_SOCK)
+                        mon.recv(4096)
+                        shot = os.path.join(ROOT, "target/wm.ppm")
+                        mon.sendall(f"screendump {shot}\n".encode())
+                        time.sleep(0.5)
+                    took_wm_screenshot = True
+                except OSError:
+                    pass
+                time.sleep(0.5)
             elif not sent_irq_keys and "keyboard IRQ waiting" in log and os.path.exists(MONITOR_SOCK):
                 try:
                     with socket.socket(socket.AF_UNIX) as mon:
@@ -290,7 +312,31 @@ def run_boot(label, disk_img):
         took_screenshot and os.path.isfile(shot) and os.path.getsize(shot) >= 10000)
     if screenshot_ok:
         print(f"Desktop screenshot: {shot} ({os.path.getsize(shot)} bytes)")
-    return proc.returncode, log, screenshot_ok
+
+    # Unit-019: the window-manager screenshot must show the final
+    # stacked desktop, pixel for pixel at the checked points
+    # (focused Clock title orange, unfocused Terminal title grey,
+    # Files body cream, Clock body blue, desktop background green).
+    wm_shot = os.path.join(ROOT, "target/wm.ppm")
+    wm_ok = took_wm_screenshot and os.path.isfile(wm_shot)
+    if wm_ok:
+        with open(wm_shot, "rb") as f:
+            data = f.read()
+        header, _, pixels = data.partition(b"255\n")
+        wm_ok = header.startswith(b"P6\n1280 800\n") and len(pixels) >= 1280 * 800 * 3
+        if wm_ok:
+            def px(x, y):
+                off = (y * 1280 + x) * 3
+                return tuple(pixels[off:off + 3])
+            wm_ok = (
+                px(780, 100) == (224, 128, 32)
+                and px(160, 130) == (96, 96, 96)
+                and px(900, 450) == (246, 240, 224)
+                and px(900, 300) == (32, 96, 128)
+                and px(20, 700) == (32, 64, 48)
+            )
+        print(f"WM screenshot: {wm_shot} ({os.path.getsize(wm_shot)} bytes) ok={wm_ok}")
+    return proc.returncode, log, screenshot_ok and wm_ok
 
 
 def main():
