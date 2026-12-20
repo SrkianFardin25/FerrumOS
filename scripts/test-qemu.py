@@ -125,6 +125,16 @@ EXPECTED = [
     "FerrumOS: coreutils cp OK",
     "FerrumOS: coreutils rm OK",
     "unit-021 verified",
+    "FerrumOS: GDT TSS syscall MSRs OK",
+    "FerrumOS: ELF loader rejects invalid images OK",
+    "FerrumOS: ELF page permissions W^X OK",
+    "Hello from ring 3 ELF via syscall",
+    "FerrumOS: ELF ring3 hello exit 7 OK",
+    "FerrumOS: ELF ET_DYN load bias OK",
+    "FerrumOS: ring3 write to RX text SIGSEGV OK",
+    "FerrumOS: ring3 read kernel page SIGSEGV OK",
+    "FerrumOS: ring3 privileged instruction #GP OK",
+    "unit-022 verified",
 ]
 
 # First boot on a fresh disk: the filesystem is formatted.

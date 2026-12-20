@@ -479,6 +479,7 @@ const SYS_EXIT_GROUP: u64 = 231;
 /// Linux errno values. A failing syscall returns the negated errno,
 /// exactly as the Linux kernel returns it in rax.
 const ENOENT: i64 = 2;
+const ENOEXEC: i64 = 8;
 const EBADF: i64 = 9;
 const EFAULT: i64 = 14;
 const EBUSY: i64 = 16;
@@ -3453,6 +3454,17 @@ core::arch::global_asm!(
     "mov rax, cr2",
     "mov qword ptr [rip + ferrum_fault_cr2], rax",
     "inc dword ptr [rip + ferrum_fault_count]",
+    // Unit-022: a fault while a ring 3 program is active kills
+    // the program (Linux SIGSEGV) and unwinds to the kernel
+    // context that launched it; the unit-013 recovery redirect
+    // below is only for the kernel's own deliberate probe.
+    "cmp byte ptr [rip + ferrum_user_active], 0",
+    "je ferrum_pf_kernel",
+    "mov rax, qword ptr [rsp + 8]",
+    "mov qword ptr [rip + ferrum_user_fault_error], rax",
+    "mov qword ptr [rip + ferrum_user_result_kind], 2",
+    "jmp ferrum_user_abort",
+    "ferrum_pf_kernel:",
     "mov rax, qword ptr [rip + ferrum_fault_recovery]",
     "mov qword ptr [rsp + 16], rax",
     "pop rax",
@@ -5994,6 +6006,1274 @@ fn window_manager_check() -> bool {
     }
 }
 
+/// Unit-022: ELF loader + ring 3 user programs.
+///
+/// FerrumOS now runs a real ELF64 program in ring 3, the way Linux
+/// does: the loader validates the ELF header and program headers,
+/// maps each PT_LOAD segment into a fresh user address space with
+/// the segment's permissions (W^X: a segment is never both writable
+/// and executable), zeroes the BSS tail, builds the Linux initial
+/// stack (argc, argv, envp, auxv) under a guard page, and enters
+/// user mode with `iretq`. The program reaches the kernel only
+/// through the `syscall` instruction: STAR/LSTAR/SFMASK are set up
+/// with FerrumOS's own GDT and TSS, the entry stub swaps GS to the
+/// per-CPU kernel stack, and the Linux x86-64 register convention
+/// (number in rax, arguments rdi/rsi/rdx/r10/r8/r9, result in rax,
+/// rcx/r11 clobbered) is honoured. User pointers are validated
+/// against the user page tables before the kernel touches them, so
+/// a program that passes a kernel address gets -EFAULT. A program
+/// that touches its read-only text or a supervisor page takes a
+/// page fault with the user bit set and is killed, as Linux kills
+/// it with SIGSEGV; a privileged instruction raises #GP and is
+/// killed the same way. The embedded ELF images below are built
+/// byte for byte in the source (like an initramfs /init); loading
+/// from the disk filesystem and a fork/execve process model are
+/// later units.
+const PAGE_USER: u64 = 1 << 2;
+const PAGE_NX: u64 = 1 << 63;
+const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
+const USER_LOAD_BIAS: u64 = 0x40_0000;
+const KERNEL_CODE_SELECTOR: u16 = 0x08;
+const KERNEL_DATA_SELECTOR: u16 = 0x10;
+const USER_DATA_SELECTOR: u16 = 0x23; // GDT 0x20 | RPL 3.
+const USER_CODE_SELECTOR: u16 = 0x2B; // GDT 0x28 | RPL 3.
+
+static mut USER_PML4: PageTable = PageTable::EMPTY;
+static mut USER_PDPT: PageTable = PageTable::EMPTY;
+static mut USER_PDS: [PageTable; 4] = [PageTable::EMPTY; 4];
+static mut USER_TABLE_POOL: [PageTable; 24] = [PageTable::EMPTY; 24];
+static mut USER_TABLE_NEXT: usize = 0;
+static mut USER_FRAMES: [TestFrame; 24] = [const { TestFrame([0; 4096]) }; 24];
+static mut USER_FRAME_NEXT: usize = 0;
+static mut USER_NX_ENABLED: bool = false;
+
+/// FerrumOS's own GDT. Layout is dictated by syscall/sysret: the
+/// kernel CS in STAR must be followed by the kernel SS, and the
+/// sysret base must be followed by user SS then user CS.
+///   0x00 null, 0x08 kernel code, 0x10 kernel data,
+///   0x18 sysret base placeholder, 0x20 user data, 0x28 user code,
+///   0x30 TSS (16 bytes, entries 6 and 7).
+static mut GDT: [u64; 8] = [0; 8];
+
+#[repr(C, align(16))]
+struct TaskStateSegment {
+    bytes: [u8; 104],
+}
+
+static mut TSS: TaskStateSegment = TaskStateSegment { bytes: [0; 104] };
+static mut USER_KERNEL_STACK: PreemptStack = PreemptStack([0; 16_384]);
+
+/// Per-CPU data reached through GS after `swapgs` in the syscall
+/// entry stub, exactly the role Linux's per-CPU area plays.
+#[repr(C)]
+struct PerCpu {
+    kernel_rsp: u64,
+    user_rsp: u64,
+}
+
+static mut PER_CPU: PerCpu = PerCpu { kernel_rsp: 0, user_rsp: 0 };
+
+core::arch::global_asm!(
+    ".global ferrum_syscall_entry",
+    "ferrum_syscall_entry:",
+    // Swap to the kernel GS (per-CPU area), save the user stack
+    // pointer and switch to the kernel stack. Interrupts are
+    // masked by SFMASK, so this runs to completion.
+    "swapgs",
+    "mov byte ptr [rip + ferrum_in_syscall], 1",
+    "mov qword ptr gs:[8], rsp",
+    "mov rsp, qword ptr gs:[0]",
+    // exit / exit_group never return to user mode: record the
+    // code and unwind to the kernel context that launched the
+    // program, the way Linux's do_exit leaves the process.
+    "cmp rax, 60",
+    "je ferrum_syscall_exit",
+    "cmp rax, 231",
+    "je ferrum_syscall_exit",
+    // Preserve every register the Linux syscall ABI preserves.
+    // rax is the result, rcx (return RIP) and r11 (RFLAGS) are
+    // the documented clobbers of the syscall instruction itself.
+    "push rcx",
+    "push r11",
+    "push rbx",
+    "push rbp",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push rdi",
+    "push rsi",
+    "push rdx",
+    "push r10",
+    "push r8",
+    "push r9",
+    // Allow supervisor access to user pages for the duration of
+    // the call when SMAP is active (Linux's stac/clac pair).
+    "cmp byte ptr [rip + ferrum_smap], 0",
+    "je ferrum_syscall_no_stac",
+    "stac",
+    "ferrum_syscall_no_stac:",
+    // Shuffle Linux syscall registers (rax, rdi, rsi, rdx, r10,
+    // r8, r9) into the System V call to the Rust dispatch
+    // (rdi, rsi, rdx, rcx, r8, r9, stack).
+    "mov r11, rax",
+    "sub rsp, 8",
+    "push r9",
+    "mov r9, r8",
+    "mov r8, r10",
+    "mov rcx, rdx",
+    "mov rdx, rsi",
+    "mov rsi, rdi",
+    "mov rdi, r11",
+    "call ferrum_syscall_dispatch",
+    "add rsp, 16",
+    "cmp byte ptr [rip + ferrum_smap], 0",
+    "je ferrum_syscall_no_clac",
+    "clac",
+    "ferrum_syscall_no_clac:",
+    "pop r9",
+    "pop r8",
+    "pop r10",
+    "pop rdx",
+    "pop rsi",
+    "pop rdi",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbp",
+    "pop rbx",
+    "pop r11",
+    "pop rcx",
+    "mov byte ptr [rip + ferrum_in_syscall], 0",
+    "mov rsp, qword ptr gs:[8]",
+    "swapgs",
+    "sysretq",
+    "ferrum_syscall_exit:",
+    "mov qword ptr [rip + ferrum_user_exit_code], rdi",
+    "mov qword ptr [rip + ferrum_user_result_kind], 1",
+    "jmp ferrum_user_abort",
+    // Shared unwind for exit, page fault and #GP in user mode:
+    // restore kernel segments and the launching kernel context.
+    // GS is swapped back only when the abort came through the
+    // syscall entry; interrupt entry never swapped it.
+    ".global ferrum_user_abort",
+    "ferrum_user_abort:",
+    "cli",
+    "cmp byte ptr [rip + ferrum_in_syscall], 0",
+    "je ferrum_abort_no_swap",
+    "mov byte ptr [rip + ferrum_in_syscall], 0",
+    "swapgs",
+    "ferrum_abort_no_swap:",
+    "mov byte ptr [rip + ferrum_user_active], 0",
+    "mov ax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov fs, ax",
+    "mov ss, ax",
+    "mov rax, qword ptr [rip + ferrum_user_result_kind]",
+    "mov rsp, qword ptr [rip + ferrum_user_kernel_rsp]",
+    "jmp qword ptr [rip + ferrum_user_return_rip]",
+    ".global ferrum_gp_handler",
+    "ferrum_gp_handler:",
+    "push rax",
+    "inc dword ptr [rip + ferrum_gp_count]",
+    "cmp byte ptr [rip + ferrum_user_active], 0",
+    "je ferrum_gp_kernel",
+    "mov rax, qword ptr [rsp + 8]",
+    "mov qword ptr [rip + ferrum_user_fault_error], rax",
+    "mov qword ptr [rip + ferrum_user_result_kind], 3",
+    "jmp ferrum_user_abort",
+    "ferrum_gp_kernel:",
+    // A #GP in the kernel itself is a FerrumOS bug: mark the
+    // serial log and stop rather than return to broken state.
+    "mov al, 0x47",
+    "mov dx, 0x3f8",
+    "out dx, al",
+    "ferrum_gp_halt:",
+    "hlt",
+    "jmp ferrum_gp_halt",
+    ".global ferrum_user_active",
+    "ferrum_user_active: .byte 0",
+    ".global ferrum_in_syscall",
+    "ferrum_in_syscall: .byte 0",
+    ".global ferrum_smap",
+    "ferrum_smap: .byte 0",
+    ".balign 8",
+    ".global ferrum_user_kernel_rsp",
+    "ferrum_user_kernel_rsp: .quad 0",
+    ".global ferrum_user_return_rip",
+    "ferrum_user_return_rip: .quad 0",
+    ".global ferrum_user_exit_code",
+    "ferrum_user_exit_code: .quad 0",
+    ".global ferrum_user_result_kind",
+    "ferrum_user_result_kind: .quad 0",
+    ".global ferrum_user_fault_error",
+    "ferrum_user_fault_error: .quad 0",
+    ".global ferrum_gp_count",
+    "ferrum_gp_count: .long 0",
+);
+
+extern "C" {
+    fn ferrum_syscall_entry();
+    fn ferrum_gp_handler();
+    static ferrum_user_active: u8;
+    static ferrum_smap: u8;
+    static ferrum_user_exit_code: u64;
+    static ferrum_user_result_kind: u64;
+    static ferrum_user_fault_error: u64;
+}
+
+/// Read a model-specific register.
+///
+/// # Safety
+/// `msr` must be a valid MSR for this CPU at ring 0.
+unsafe fn rdmsr(msr: u32) -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: the caller guarantees a valid ring-0 MSR.
+    unsafe {
+        asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high,
+            options(nomem, nostack, preserves_flags));
+    }
+    ((high as u64) << 32) | low as u64
+}
+
+/// Write a model-specific register.
+///
+/// # Safety
+/// `msr` must be a valid MSR for this CPU at ring 0 and `value`
+/// must be a value that register accepts.
+unsafe fn wrmsr(msr: u32, value: u64) {
+    // SAFETY: the caller guarantees a valid ring-0 MSR and value.
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Install FerrumOS's GDT and TSS and program the syscall MSRs.
+/// Returns false if the CPU lacks the syscall instruction.
+fn setup_ring3() -> bool {
+    // SAFETY: single-threaded with interrupts off. The GDT and TSS
+    // are FerrumOS statics fully built before lgdt/ltr, the CS
+    // reload lands on the next instruction, every present IDT gate
+    // is repointed at the new kernel code selector, and the MSRs
+    // written (EFER, STAR, LSTAR, SFMASK, GS bases) are the
+    // documented syscall-entry registers.
+    unsafe {
+        // CPUID 8000_0001h EDX: bit 11 syscall/sysret, bit 20 NX.
+        let ext = core::arch::x86_64::__cpuid(0x8000_0001);
+        if ext.edx & (1 << 11) == 0 {
+            serial_write("FerrumOS: CPU has no syscall instruction\n");
+            return false;
+        }
+        let nx_supported = ext.edx & (1 << 20) != 0;
+
+        let gdt = core::ptr::addr_of_mut!(GDT) as *mut u64;
+        let kernel_stack_top =
+            core::ptr::addr_of_mut!(USER_KERNEL_STACK.0) as u64 + 16_384;
+        let tss_base = core::ptr::addr_of_mut!(TSS.bytes) as u64;
+        // TSS: rsp0 at offset 4, I/O map base (offset 102) past
+        // the end of the TSS, so user port I/O always faults.
+        let tss = tss_base as *mut u8;
+        core::ptr::write_bytes(tss, 0, 104);
+        (tss.add(4) as *mut u64).write_unaligned(kernel_stack_top);
+        (tss.add(102) as *mut u16).write_unaligned(104);
+
+        gdt.add(1).write_volatile(0x00AF_9A00_0000_FFFF); // Kernel code.
+        gdt.add(2).write_volatile(0x00CF_9200_0000_FFFF); // Kernel data.
+        gdt.add(3).write_volatile(0x00AF_FA00_0000_FFFF); // Sysret base.
+        gdt.add(4).write_volatile(0x00CF_F200_0000_FFFF); // User data.
+        gdt.add(5).write_volatile(0x00AF_FA00_0000_FFFF); // User code.
+        let tss_limit = 103u64;
+        gdt.add(6).write_volatile(
+            tss_limit
+                | ((tss_base & 0xFF_FFFF) << 16)
+                | (0x89 << 40)
+                | (((tss_base >> 24) & 0xFF) << 56),
+        );
+        gdt.add(7).write_volatile(tss_base >> 32);
+
+        #[repr(C, packed)]
+        struct DescriptorPointer {
+            limit: u16,
+            base: u64,
+        }
+        let gdt_pointer = DescriptorPointer {
+            limit: (core::mem::size_of::<[u64; 8]>() - 1) as u16,
+            base: gdt as u64,
+        };
+        asm!(
+            "lgdt [{ptr}]",
+            "push 0x08",
+            "lea rax, [rip + 2f]",
+            "push rax",
+            "retfq",
+            "2:",
+            "mov ax, 0x10",
+            "mov ds, ax",
+            "mov es, ax",
+            "mov fs, ax",
+            "mov ss, ax",
+            "mov ax, 0x30",
+            "ltr ax",
+            ptr = in(reg) &gdt_pointer,
+            out("rax") _,
+            options(nostack)
+        );
+
+        // Repoint every present IDT gate at the new kernel code
+        // selector and install the #GP handler (vector 13). The
+        // page-fault gate keeps its unit-013 handler.
+        let idt = core::ptr::addr_of_mut!(IDT) as *mut IdtEntry;
+        for i in 0..256usize {
+            let entry = &mut *idt.add(i);
+            if entry.type_attr & 0x80 != 0 {
+                entry.selector = KERNEL_CODE_SELECTOR;
+            }
+        }
+        IDT[13].set(
+            ferrum_gp_handler as *const () as usize as u64,
+            KERNEL_CODE_SELECTOR,
+        );
+
+        // Per-CPU area and GS bases: user GS is 0, kernel GS (after
+        // swapgs) is the per-CPU struct with the kernel stack.
+        core::ptr::addr_of_mut!(PER_CPU.kernel_rsp)
+            .write_volatile(kernel_stack_top);
+        core::ptr::addr_of_mut!(PER_CPU.user_rsp).write_volatile(0);
+        wrmsr(0xC000_0101, 0); // IA32_GS_BASE (user).
+        wrmsr(0xC000_0102, core::ptr::addr_of!(PER_CPU) as u64); // KERNEL_GS_BASE.
+
+        // EFER: enable syscall (SCE) and, when the CPU has it, NX
+        // page protection so data and stack pages are not executable.
+        let mut efer = rdmsr(0xC000_0080);
+        efer |= 1; // SCE.
+        if nx_supported {
+            efer |= 1 << 11; // NXE.
+        }
+        wrmsr(0xC000_0080, efer);
+        core::ptr::addr_of_mut!(USER_NX_ENABLED).write_volatile(nx_supported);
+
+        // STAR: kernel CS 0x08 (SS 0x10 follows), sysret base 0x18
+        // (user SS 0x20 and user CS 0x28 follow).
+        let star = ((0x18u64) << 48) | ((KERNEL_CODE_SELECTOR as u64) << 32);
+        wrmsr(0xC000_0081, star);
+        wrmsr(
+            0xC000_0082,
+            ferrum_syscall_entry as *const () as usize as u64,
+        ); // LSTAR.
+        // SFMASK: mask TF, IF, DF, IOPL, NT and AC on syscall entry.
+        wrmsr(0xC000_0084, 0x4_7700);
+
+        // SMAP: if CR4.SMAP is active the entry stub must stac
+        // before the kernel touches user buffers.
+        let cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        (core::ptr::addr_of!(ferrum_smap) as *mut u8)
+            .write_volatile(u8::from(cr4 & (1 << 21) != 0));
+
+        // Read everything back: selectors, MSRs, TSS stack.
+        let cs: u16;
+        let ss: u16;
+        let tr: u16;
+        asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+        asm!("mov {0:x}, ss", out(reg) ss, options(nomem, nostack, preserves_flags));
+        asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags));
+        let ok = cs == KERNEL_CODE_SELECTOR
+            && ss == KERNEL_DATA_SELECTOR
+            && tr == 0x30
+            && rdmsr(0xC000_0081) == star
+            && rdmsr(0xC000_0082)
+                == ferrum_syscall_entry as *const () as usize as u64
+            && rdmsr(0xC000_0084) == 0x4_7700
+            && rdmsr(0xC000_0080) & 1 == 1
+            && (tss.add(4) as *const u64).read_unaligned() == kernel_stack_top;
+        if !ok {
+            serial_write("FerrumOS: GDT TSS syscall MSR readback mismatch\n");
+            return false;
+        }
+        serial_write("FerrumOS: GDT TSS syscall MSRs OK\n");
+        true
+    }
+}
+
+/// One validated PT_LOAD segment of an ELF image.
+#[derive(Clone, Copy)]
+struct ElfSegment {
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+    flags: u32,
+}
+
+/// A loaded user program: entry point and initial stack pointer.
+struct LoadedElf {
+    entry: u64,
+    stack_pointer: u64,
+    text_va: u64,
+    data_va: u64,
+}
+
+fn elf_u16(image: &[u8], at: usize) -> Option<u16> {
+    let bytes = image.get(at..at + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn elf_u32(image: &[u8], at: usize) -> Option<u32> {
+    let bytes = image.get(at..at + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn elf_u64(image: &[u8], at: usize) -> Option<u64> {
+    let bytes = image.get(at..at + 8)?;
+    let mut value = [0u8; 8];
+    value.copy_from_slice(bytes);
+    Some(u64::from_le_bytes(value))
+}
+
+/// Allocate a zeroed user frame. Frames are FerrumOS statics, so
+/// the identity address is the physical address.
+fn alloc_user_frame() -> Option<*mut u8> {
+    // SAFETY: single-threaded loader; the frame pool is only
+    // touched here and the returned frame is exclusively owned by
+    // the address space being built.
+    unsafe {
+        let next = core::ptr::addr_of!(USER_FRAME_NEXT).read_volatile();
+        if next >= 24 {
+            return None;
+        }
+        core::ptr::addr_of_mut!(USER_FRAME_NEXT).write_volatile(next + 1);
+        let frame = core::ptr::addr_of_mut!(USER_FRAMES[next].0) as *mut u8;
+        core::ptr::write_bytes(frame, 0, 4096);
+        Some(frame)
+    }
+}
+
+/// Allocate a zeroed page table from the user table pool.
+fn alloc_user_table() -> Option<*mut u64> {
+    // SAFETY: single-threaded loader; pool tables are exclusively
+    // owned by the address space being built.
+    unsafe {
+        let next = core::ptr::addr_of!(USER_TABLE_NEXT).read_volatile();
+        if next >= 24 {
+            return None;
+        }
+        core::ptr::addr_of_mut!(USER_TABLE_NEXT).write_volatile(next + 1);
+        let table = core::ptr::addr_of_mut!(USER_TABLE_POOL[next].entries)
+            as *mut u64;
+        core::ptr::write_bytes(table as *mut u8, 0, 4096);
+        Some(table)
+    }
+}
+
+/// Walk the user page tables to the leaf entry for `va`, if any.
+/// Huge leaves are returned as their 2 MiB / 1 GiB entries.
+fn user_leaf(va: u64) -> Option<u64> {
+    // SAFETY: the tables walked are FerrumOS statics built by the
+    // loader; entries are read volatile and never followed unless
+    // present, and physical addresses are identity-mapped.
+    unsafe {
+        let mut table = core::ptr::addr_of!(USER_PML4.entries) as *const u64;
+        for level in (1..=4).rev() {
+            let index = ((va >> (12 + 9 * (level - 1))) & 0x1FF) as usize;
+            let entry = table.add(index).read_volatile();
+            if entry & PAGE_PRESENT == 0 {
+                return None;
+            }
+            if level == 1 || (level <= 3 && entry & PAGE_HUGE != 0) {
+                return Some(entry);
+            }
+            table = (entry & 0x000F_FFFF_FFFF_F000) as *const u64;
+        }
+        None
+    }
+}
+
+/// Map one 4 KiB user page, splitting a 2 MiB identity huge page
+/// into 4 KiB supervisor entries first when the user page lands
+/// inside the kernel's identity region. Intermediate entries get
+/// the user bit; protection comes from the leaf, so supervisor
+/// leaves stay supervisor-only.
+///
+/// # Safety
+/// Interrupts must be off and no user program may be running: the
+/// tables are rewritten in place.
+unsafe fn map_user_page(va: u64, phys: u64, flags: u64) -> Result<(), i64> {
+    // SAFETY: the caller guarantees interrupts off and no running
+    // user program; every table touched is a FerrumOS static and
+    // new tables come from the loader's own pool.
+    unsafe {
+        let mut table = core::ptr::addr_of_mut!(USER_PML4.entries) as *mut u64;
+        for level in (2..=4).rev() {
+            let index = ((va >> (12 + 9 * (level - 1))) & 0x1FF) as usize;
+            let slot = table.add(index);
+            let entry = slot.read_volatile();
+            if entry & PAGE_PRESENT == 0 {
+                let new_table = alloc_user_table().ok_or(-ENOSPC)?;
+                slot.write_volatile(
+                    new_table as u64 | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER,
+                );
+                table = new_table;
+            } else if level == 2 && entry & PAGE_HUGE != 0 {
+                // Split the 2 MiB identity page: every 4 KiB entry
+                // keeps naming its identity frame as supervisor,
+                // then the one user page replaces its entry below.
+                let pt = alloc_user_table().ok_or(-ENOSPC)?;
+                let base = entry & !0x1F_FFFF;
+                for i in 0..512u64 {
+                    pt.add(i as usize).write_volatile(
+                        (base + i * 4096) | PAGE_PRESENT | PAGE_WRITABLE,
+                    );
+                }
+                slot.write_volatile(
+                    pt as u64 | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER,
+                );
+                table = pt;
+            } else if entry & PAGE_HUGE != 0 {
+                return Err(-EINVAL);
+            } else {
+                // The intermediate entry must allow user access or
+                // the leaf's user bit would never be reached.
+                slot.write_volatile(entry | PAGE_USER);
+                table = (entry & 0x000F_FFFF_FFFF_F000) as *mut u64;
+            }
+        }
+        let index = ((va >> 12) & 0x1FF) as usize;
+        table
+            .add(index)
+            .write_volatile(phys | PAGE_PRESENT | PAGE_USER | flags);
+        Ok(())
+    }
+}
+
+/// Reset the user address space: kernel identity and device
+/// mappings stay supervisor-only, user pages are added on top.
+///
+/// # Safety
+/// Interrupts must be off and no user program may be running.
+unsafe fn reset_user_address_space() {
+    // SAFETY: the caller guarantees interrupts off and no running
+    // user program; the tables rewritten are FerrumOS statics and
+    // the kernel mappings copied are the unit-013 identity tables
+    // plus the alias/MMIO entries already in the kernel PML4.
+    unsafe {
+        core::ptr::addr_of_mut!(USER_TABLE_NEXT).write_volatile(0);
+        core::ptr::addr_of_mut!(USER_FRAME_NEXT).write_volatile(0);
+        let pml4 = core::ptr::addr_of_mut!(USER_PML4.entries) as *mut u64;
+        let kernel_pml4 = core::ptr::addr_of!(PML4.entries) as *const u64;
+        for i in 0..512usize {
+            // Entries above the identity region (alias, MMIO) are
+            // shared supervisor-only; entry 0 is rebuilt below.
+            let shared = if i == 0 {
+                0
+            } else {
+                kernel_pml4.add(i).read_volatile() & !PAGE_USER
+            };
+            pml4.add(i).write_volatile(shared);
+        }
+        let pdpt = core::ptr::addr_of_mut!(USER_PDPT.entries) as *mut u64;
+        core::ptr::write_bytes(pdpt as *mut u8, 0, 4096);
+        for i in 0..4usize {
+            let pd = core::ptr::addr_of_mut!(USER_PDS[i].entries) as *mut u64;
+            let identity =
+                core::ptr::addr_of!(IDENTITY_PDS[i].entries) as *const u64;
+            for j in 0..512usize {
+                pd.add(j).write_volatile(identity.add(j).read_volatile());
+            }
+            pdpt.add(i)
+                .write_volatile(pd as u64 | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
+        }
+        pml4.write_volatile(pdpt as u64 | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
+    }
+}
+
+/// Validate and load an ELF64 executable into a fresh user address
+/// space, Linux `load_elf_binary` style. Supports ET_EXEC and
+/// ET_DYN (loaded at USER_LOAD_BIAS), PT_LOAD segments with W^X
+/// permissions and BSS zeroing, and the Linux initial stack.
+/// Anything malformed is -ENOEXEC, as on Linux; a PT_INTERP image
+/// is rejected because there is no dynamic linker yet.
+///
+/// # Safety
+/// Interrupts must be off and no user program may be running.
+unsafe fn load_elf(image: &[u8]) -> Result<LoadedElf, i64> {
+    // Header validation, mirroring the checks Linux makes before
+    // it trusts a single field of the image.
+    if image.len() < 64
+        || &image[0..4] != b"\x7fELF"
+        || image[4] != 2 // ELFCLASS64.
+        || image[5] != 1 // Little-endian.
+        || image[6] != 1 // EV_CURRENT.
+        || (image[7] != 0 && image[7] != 3) // System V or GNU ABI.
+    {
+        return Err(-ENOEXEC);
+    }
+    let elf_type = elf_u16(image, 16).ok_or(-ENOEXEC)?;
+    let machine = elf_u16(image, 18).ok_or(-ENOEXEC)?;
+    let version = elf_u32(image, 20).ok_or(-ENOEXEC)?;
+    let entry_raw = elf_u64(image, 24).ok_or(-ENOEXEC)?;
+    let phoff = elf_u64(image, 32).ok_or(-ENOEXEC)?;
+    let ehsize = elf_u16(image, 52).ok_or(-ENOEXEC)?;
+    let phentsize = elf_u16(image, 54).ok_or(-ENOEXEC)?;
+    let phnum = elf_u16(image, 56).ok_or(-ENOEXEC)?;
+    if (elf_type != 2 && elf_type != 3) // ET_EXEC or ET_DYN.
+        || machine != 62 // EM_X86_64.
+        || version != 1
+        || ehsize != 64
+        || phentsize != 56
+        || phnum == 0
+        || phnum > 16
+    {
+        return Err(-ENOEXEC);
+    }
+    let ph_end = phoff
+        .checked_add(u64::from(phnum) * 56)
+        .ok_or(-ENOEXEC)?;
+    if phoff < 64 || ph_end > image.len() as u64 {
+        return Err(-ENOEXEC);
+    }
+    let bias = if elf_type == 3 { USER_LOAD_BIAS } else { 0 };
+    let entry = bias.checked_add(entry_raw).ok_or(-ENOEXEC)?;
+
+    let mut segments = [ElfSegment {
+        offset: 0,
+        vaddr: 0,
+        filesz: 0,
+        memsz: 0,
+        flags: 0,
+    }; 16];
+    let mut segment_count = 0usize;
+    let mut entry_executable = false;
+    for i in 0..phnum as usize {
+        let at = phoff as usize + i * 56;
+        let kind = elf_u32(image, at).ok_or(-ENOEXEC)?;
+        if kind == 3 {
+            return Err(-ENOEXEC); // PT_INTERP: no dynamic linker yet.
+        }
+        if kind != 1 {
+            continue; // Only PT_LOAD is mapped.
+        }
+        let flags = elf_u32(image, at + 4).ok_or(-ENOEXEC)?;
+        let offset = elf_u64(image, at + 8).ok_or(-ENOEXEC)?;
+        let vaddr_raw = elf_u64(image, at + 16).ok_or(-ENOEXEC)?;
+        let filesz = elf_u64(image, at + 32).ok_or(-ENOEXEC)?;
+        let memsz = elf_u64(image, at + 40).ok_or(-ENOEXEC)?;
+        let align = elf_u64(image, at + 48).ok_or(-ENOEXEC)?;
+        let vaddr = bias.checked_add(vaddr_raw).ok_or(-ENOEXEC)?;
+        if flags & !7 != 0
+            || flags & 3 == 3 // W^X: never writable and executable.
+            || filesz > memsz
+            || memsz == 0
+            || memsz > 16 * 4096
+            || offset.checked_add(filesz).ok_or(-ENOEXEC)? > image.len() as u64
+            || vaddr >= 0x0000_8000_0000_0000
+            || vaddr.checked_add(memsz).ok_or(-ENOEXEC)?
+                >= 0x0000_8000_0000_0000
+            || (align > 1 && (!align.is_power_of_two() || vaddr % align != offset % align))
+        {
+            return Err(-ENOEXEC);
+        }
+        if flags & 1 != 0 && entry >= vaddr && entry < vaddr + memsz {
+            entry_executable = true;
+        }
+        segments[segment_count] = ElfSegment {
+            offset,
+            vaddr,
+            filesz,
+            memsz,
+            flags,
+        };
+        segment_count += 1;
+    }
+    if segment_count == 0 || !entry_executable {
+        return Err(-ENOEXEC);
+    }
+
+    // SAFETY: the caller guarantees interrupts off and no running
+    // user program; frames and tables come from the loader pools
+    // and are written through their identity addresses.
+    unsafe {
+        reset_user_address_space();
+        let nx = core::ptr::addr_of!(USER_NX_ENABLED).read_volatile();
+        let mut text_va = 0u64;
+        let mut data_va = 0u64;
+        for segment in &segments[..segment_count] {
+            if segment.flags & 1 != 0 && text_va == 0 {
+                text_va = segment.vaddr;
+            }
+            if segment.flags & 2 != 0 && data_va == 0 {
+                data_va = segment.vaddr;
+            }
+            let first_page = segment.vaddr & !0xFFF;
+            let last_page = (segment.vaddr + segment.memsz - 1) & !0xFFF;
+            let mut page = first_page;
+            while page <= last_page {
+                // Reuse the frame when an earlier segment already
+                // mapped this page as a user page (shared page),
+                // merging permissions under the same W^X rule.
+                let existing = user_leaf(page).filter(|leaf| leaf & PAGE_USER != 0);
+                let frame = match existing {
+                    Some(leaf) => {
+                        let merged_writable =
+                            leaf & PAGE_WRITABLE != 0 || segment.flags & 2 != 0;
+                        let merged_executable =
+                            leaf & PAGE_NX == 0 || segment.flags & 1 != 0;
+                        if merged_writable && merged_executable && nx {
+                            return Err(-ENOEXEC);
+                        }
+                        (leaf & 0x000F_FFFF_FFFF_F000) as *mut u8
+                    }
+                    None => alloc_user_frame().ok_or(-ENOSPC)?,
+                };
+                // Copy the file bytes that fall on this page; the
+                // rest of the frame is already zero, which is the
+                // BSS tail Linux guarantees.
+                let page_start = core::cmp::max(page, segment.vaddr);
+                let file_end = segment.vaddr + segment.filesz;
+                if page_start < file_end {
+                    let copy_end = core::cmp::min(page + 4096, file_end);
+                    let src = segment.offset + (page_start - segment.vaddr);
+                    core::ptr::copy_nonoverlapping(
+                        image.as_ptr().add(src as usize),
+                        frame.add((page_start - page) as usize),
+                        (copy_end - page_start) as usize,
+                    );
+                }
+                let mut flags = 0u64;
+                if segment.flags & 2 != 0
+                    || existing.is_some_and(|leaf| leaf & PAGE_WRITABLE != 0)
+                {
+                    flags |= PAGE_WRITABLE;
+                }
+                if nx
+                    && segment.flags & 1 == 0
+                    && !existing.is_some_and(|leaf| leaf & PAGE_NX == 0)
+                {
+                    flags |= PAGE_NX;
+                }
+                map_user_page(page, frame as u64, flags)?;
+                page += 4096;
+            }
+        }
+        // Initial stack: one writable, non-executable page with an
+        // unmapped guard page below it, holding the Linux layout
+        // argc, argv[], NULL, envp NULL, auxv pairs, AT_NULL, and
+        // the argv[0] string at the top.
+        let stack_frame = alloc_user_frame().ok_or(-ENOSPC)?;
+        let mut stack_flags = PAGE_WRITABLE;
+        if nx {
+            stack_flags |= PAGE_NX;
+        }
+        map_user_page(USER_STACK_TOP - 4096, stack_frame as u64, stack_flags)?;
+        let name = b"hello-elf\0";
+        let name_addr = USER_STACK_TOP - 16;
+        core::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            stack_frame.add((name_addr - (USER_STACK_TOP - 4096)) as usize),
+            name.len(),
+        );
+        // AT_PAGESZ, AT_ENTRY, AT_UID, AT_EUID, AT_GID, AT_EGID.
+        let auxv: [u64; 14] = [
+            6, 4096, 9, entry, 11, 0, 12, 0, 13, 0, 14, 0, 0, 0,
+        ];
+        let word_count = 1 + 2 + 1 + auxv.len();
+        let stack_pointer = (name_addr - (word_count as u64) * 8) & !0xF;
+        let words = stack_frame
+            .add((stack_pointer - (USER_STACK_TOP - 4096)) as usize)
+            as *mut u64;
+        words.write_unaligned(1); // argc.
+        words.add(1).write_unaligned(name_addr); // argv[0].
+        words.add(2).write_unaligned(0); // argv NULL.
+        words.add(3).write_unaligned(0); // envp NULL.
+        for (i, value) in auxv.iter().enumerate() {
+            words.add(4 + i).write_unaligned(*value);
+        }
+
+        Ok(LoadedElf {
+            entry,
+            stack_pointer,
+            text_va,
+            data_va,
+        })
+    }
+}
+
+/// True when every page of `[ptr, ptr + len)` is a present user
+/// page, writable too when the kernel is about to write there.
+/// This is the check that turns a kernel pointer from user mode
+/// into -EFAULT instead of a kernel memory access.
+fn user_range_ok(ptr: u64, len: u64, writable: bool) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if ptr >= 0x0000_8000_0000_0000 {
+        return false;
+    }
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
+    if end > 0x0000_8000_0000_0000 {
+        return false;
+    }
+    let mut page = ptr & !0xFFF;
+    while page < end {
+        match user_leaf(page) {
+            Some(leaf)
+                if leaf & PAGE_USER != 0
+                    && (!writable || leaf & PAGE_WRITABLE != 0) => {}
+            _ => return false,
+        }
+        page += 4096;
+    }
+    true
+}
+
+/// Rust side of the syscall entry stub. Validates user pointers
+/// against the user page tables, then runs the unit-020 dispatch.
+/// The calling convention is System V explicitly: on the UEFI
+/// target a plain extern "C" function would use the Microsoft
+/// x64 convention and read its arguments from the wrong registers.
+#[no_mangle]
+extern "sysv64" fn ferrum_syscall_dispatch(
+    number: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+    arg6: u64,
+) -> i64 {
+    let args = [arg1, arg2, arg3, arg4, arg5, arg6];
+    let pointers_ok = match number {
+        SYS_READ => user_range_ok(arg2, arg3, true),
+        SYS_WRITE => user_range_ok(arg2, arg3, false),
+        SYS_OPEN | SYS_CHDIR | SYS_MKDIR | SYS_RMDIR | SYS_UNLINK => {
+            user_range_ok(arg1, 1, false)
+        }
+        SYS_STAT => user_range_ok(arg1, 1, false) && user_range_ok(arg2, 144, true),
+        SYS_FSTAT => user_range_ok(arg2, 144, true),
+        SYS_UNAME => user_range_ok(arg1, 6 * 65, true),
+        SYS_GETCWD => user_range_ok(arg1, arg2.min(4096), true),
+        SYS_GETDENTS64 => user_range_ok(arg2, arg3, true),
+        SYS_CLOCK_GETTIME => user_range_ok(arg2, 16, true),
+        _ => true,
+    };
+    if !pointers_ok {
+        return -EFAULT;
+    }
+    syscall(number, args)
+}
+
+/// Run a loaded program in ring 3 and report how it ended:
+/// 1 = exit (code in ferrum_user_exit_code), 2 = page fault,
+/// 3 = general protection fault.
+///
+/// # Safety
+/// `loaded` must come from `load_elf`, interrupts off, and the
+/// GDT/TSS/syscall setup from `setup_ring3` must be in place.
+unsafe fn run_user_program(loaded: &LoadedElf) -> u64 {
+    // SAFETY: the caller guarantees a loaded image and ring-3
+    // setup. The user PML4 identity-maps the kernel supervisor-
+    // only, so kernel code, stack and IDT keep working across the
+    // CR3 switch; the launching context is saved for the abort
+    // path, and CR3 is restored before returning.
+    unsafe {
+        (core::ptr::addr_of!(ferrum_user_result_kind) as *mut u64)
+            .write_volatile(0);
+        (core::ptr::addr_of!(ferrum_user_exit_code) as *mut u64)
+            .write_volatile(0);
+        (core::ptr::addr_of!(ferrum_user_fault_error) as *mut u64)
+            .write_volatile(0);
+        (core::ptr::addr_of!(ferrum_user_active) as *mut u8).write_volatile(1);
+        let user_pml4 = core::ptr::addr_of!(USER_PML4.entries) as u64;
+        asm!("mov cr3, {}", in(reg) user_pml4, options(nostack));
+        let kind: u64;
+        asm!(
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "mov qword ptr [rip + ferrum_user_kernel_rsp], rsp",
+            "lea rax, [rip + 2f]",
+            "mov qword ptr [rip + ferrum_user_return_rip], rax",
+            // iret frame: SS, RSP, RFLAGS (IF set), CS, RIP.
+            "push {user_ss}",
+            "push {user_rsp}",
+            "push 0x202",
+            "push {user_cs}",
+            "push {entry}",
+            // User segment registers and a clean register file,
+            // as Linux gives a fresh process.
+            "mov ax, 0x23",
+            "mov ds, ax",
+            "mov es, ax",
+            "mov fs, ax",
+            "xor eax, eax",
+            "xor ebx, ebx",
+            "xor ecx, ecx",
+            "xor edx, edx",
+            "xor esi, esi",
+            "xor edi, edi",
+            "xor ebp, ebp",
+            "xor r8d, r8d",
+            "xor r9d, r9d",
+            "xor r10d, r10d",
+            "xor r11d, r11d",
+            "xor r12d, r12d",
+            "xor r13d, r13d",
+            "xor r14d, r14d",
+            "xor r15d, r15d",
+            "iretq",
+            // The abort path lands here with rax = result kind
+            // and rsp restored to the pushes above.
+            "2:",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            user_ss = in(reg) u64::from(USER_DATA_SELECTOR),
+            user_rsp = in(reg) loaded.stack_pointer,
+            user_cs = in(reg) u64::from(USER_CODE_SELECTOR),
+            entry = in(reg) loaded.entry,
+            out("rax") kind,
+            out("rcx") _,
+            out("rdx") _,
+            out("rsi") _,
+            out("rdi") _,
+            out("r8") _,
+            out("r9") _,
+            out("r10") _,
+            out("r11") _,
+        );
+        let kernel_pml4 = core::ptr::addr_of!(PML4.entries) as u64;
+        asm!("mov cr3, {}", in(reg) kernel_pml4, options(nostack));
+        kind
+    }
+}
+
+/// Read one qword of user memory through its frame, for checks.
+fn read_user_u64(va: u64) -> Option<u64> {
+    let leaf = user_leaf(va)?;
+    if leaf & PAGE_USER == 0 {
+        return None;
+    }
+    let frame = (leaf & 0x000F_FFFF_FFFF_F000) as *const u8;
+    // SAFETY: the leaf names a loader-owned frame, identity-mapped,
+    // and the offset is inside that frame.
+    unsafe {
+        Some(
+            frame
+                .add((va & 0xFFF) as usize)
+                .cast::<u64>()
+                .read_unaligned(),
+        )
+    }
+}
+
+/// The hello program's machine code. Source, assembled and
+/// verified on the host; it runs at 0x401000 with its data segment
+/// at 0x402000 (message, counter at +0x40, BSS qword at +0x48):
+/// check CPL is 3, argc is 1, argv[0] starts "he", the counter
+/// starts at 41 and BSS at 0; increment the counter; write the
+/// message; getpid must be 1; an unknown syscall must return
+/// -ENOSYS; writing from a kernel address must return -EFAULT;
+/// the counter must now be 42; exit(7). Each mismatch exits
+/// with its own code (91 CPL, 92 argc, 93 argv, 94 counter,
+/// 95 BSS, 96 write, 97 getpid, 98 ENOSYS, 99 EFAULT, 100 final
+/// counter) so a failure names the broken check.
+const HELLO_CODE: &[u8] = &[
+    0x66, 0x8c, 0xc8, 0x83, 0xe0, 0x03, 0x83, 0xf8, 0x03, 0x0f, 0x85, 0xb4, 0x00, 0x00,
+    0x00, 0x48, 0x83, 0x3c, 0x24, 0x01, 0x0f, 0x85, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x8b,
+    0x44, 0x24, 0x08, 0x80, 0x38, 0x68, 0x0f, 0x85, 0xa9, 0x00, 0x00, 0x00, 0x80, 0x78,
+    0x01, 0x65, 0x0f, 0x85, 0x9f, 0x00, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x25, 0x40, 0x20,
+    0x40, 0x00, 0x29, 0x0f, 0x85, 0x97, 0x00, 0x00, 0x00, 0x48, 0x83, 0x3c, 0x25, 0x48,
+    0x20, 0x40, 0x00, 0x00, 0x0f, 0x85, 0x8f, 0x00, 0x00, 0x00, 0x48, 0xff, 0x04, 0x25,
+    0x40, 0x20, 0x40, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00,
+    0xbe, 0x00, 0x20, 0x40, 0x00, 0xba, 0x22, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83,
+    0xf8, 0x22, 0x75, 0x72, 0xb8, 0x27, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8,
+    0x01, 0x75, 0x6c, 0xb8, 0x0f, 0x27, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xda,
+    0x75, 0x66, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0x00,
+    0x00, 0x10, 0x00, 0xba, 0x04, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf2,
+    0x75, 0x51, 0x48, 0x83, 0x3c, 0x25, 0x40, 0x20, 0x40, 0x00, 0x2a, 0x75, 0x4d, 0xb8,
+    0x3c, 0x00, 0x00, 0x00, 0xbf, 0x07, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b, 0xbf,
+    0x5b, 0x00, 0x00, 0x00, 0xeb, 0x3d, 0xbf, 0x5c, 0x00, 0x00, 0x00, 0xeb, 0x36, 0xbf,
+    0x5d, 0x00, 0x00, 0x00, 0xeb, 0x2f, 0xbf, 0x5e, 0x00, 0x00, 0x00, 0xeb, 0x28, 0xbf,
+    0x5f, 0x00, 0x00, 0x00, 0xeb, 0x21, 0xbf, 0x60, 0x00, 0x00, 0x00, 0xeb, 0x1a, 0xbf,
+    0x61, 0x00, 0x00, 0x00, 0xeb, 0x13, 0xbf, 0x62, 0x00, 0x00, 0x00, 0xeb, 0x0c, 0xbf,
+    0x63, 0x00, 0x00, 0x00, 0xeb, 0x05, 0xbf, 0x64, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b,
+];
+
+/// Fault probe: write to its own read-only text page, then
+/// exit(55) if the write somehow succeeds. It must not.
+const FAULT_TEXT_CODE: &[u8] = &[
+    0xc6, 0x04, 0x25, 0x00, 0x10, 0x40, 0x00, 0x90, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0xbf,
+    0x37, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b,
+];
+
+/// Fault probe: read a supervisor identity page, then exit(55).
+const FAULT_KERNEL_CODE: &[u8] = &[
+    0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x10, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0xbf,
+    0x37, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b,
+];
+
+/// Fault probe: a privileged instruction (cli) in ring 3, then
+/// exit(55). It must raise #GP instead.
+const FAULT_CLI_CODE: &[u8] = &[
+    0xfa, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0xbf, 0x37, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f,
+    0x0b,
+];
+
+/// Build one embedded ELF64 image around `code`: an RX PT_LOAD at
+/// base+0x1000 and an RW PT_LOAD at base+0x2000 holding the
+/// message, the counter (41) and an 8-byte BSS tail. ET_EXEC uses
+/// base 0x400000 in the headers; ET_DYN uses base 0 and relies on
+/// the loader's load bias, landing at the same addresses.
+fn build_elf_image(code: &[u8], dynamic: bool, image: &mut [u8]) {
+    for byte in image.iter_mut() {
+        *byte = 0;
+    }
+    let base: u64 = if dynamic { 0 } else { USER_LOAD_BIAS };
+    let put16 = |image: &mut [u8], at: usize, value: u16| {
+        image[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    };
+    let put32 = |image: &mut [u8], at: usize, value: u32| {
+        image[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let put64 = |image: &mut [u8], at: usize, value: u64| {
+        image[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    image[0..4].copy_from_slice(b"\x7fELF");
+    image[4] = 2; // ELFCLASS64.
+    image[5] = 1; // Little-endian.
+    image[6] = 1; // EV_CURRENT.
+    put16(image, 16, if dynamic { 3 } else { 2 }); // ET_DYN / ET_EXEC.
+    put16(image, 18, 62); // EM_X86_64.
+    put32(image, 20, 1);
+    put64(image, 24, base + 0x1000); // Entry.
+    put64(image, 32, 64); // Program header offset.
+    put16(image, 52, 64); // ELF header size.
+    put16(image, 54, 56); // Program header size.
+    put16(image, 56, 2); // Program header count.
+    // PT_LOAD RX: the code.
+    put32(image, 64, 1);
+    put32(image, 68, 5); // PF_R | PF_X.
+    put64(image, 72, 0x1000);
+    put64(image, 80, base + 0x1000);
+    put64(image, 88, base + 0x1000);
+    put64(image, 96, code.len() as u64);
+    put64(image, 104, code.len() as u64);
+    put64(image, 112, 0x1000);
+    // PT_LOAD RW: message, counter, BSS tail.
+    put32(image, 120, 1);
+    put32(image, 124, 6); // PF_R | PF_W.
+    put64(image, 128, 0x2000);
+    put64(image, 136, base + 0x2000);
+    put64(image, 144, base + 0x2000);
+    put64(image, 152, 72); // filesz.
+    put64(image, 160, 80); // memsz: 8 bytes of BSS.
+    put64(image, 168, 0x1000);
+    image[0x1000..0x1000 + code.len()].copy_from_slice(code);
+    let message = b"Hello from ring 3 ELF via syscall\n";
+    image[0x2000..0x2000 + message.len()].copy_from_slice(message);
+    put64(image, 0x2040, 41);
+}
+
+/// Unit-022 check: GDT/TSS/syscall setup, loader rejection of
+/// malformed images, a ring-3 ELF hello with exact exit code,
+/// page-permission and stack-layout verification, an ET_DYN load
+/// at the bias, and the three isolation faults (write to RX text,
+/// read a supervisor page, privileged instruction), each killing
+/// the program while the kernel carries on.
+fn elf_ring3_check() -> bool {
+    macro_rules! check {
+        ($cond:expr, $msg:expr) => {
+            if !($cond) {
+                serial_write($msg);
+                return false;
+            }
+        };
+    }
+    // SAFETY: interrupts are off and stay off in the kernel for
+    // this check; the loader and runner contracts above hold, and
+    // every image loaded is built by build_elf_image or a mutation
+    // of one.
+    unsafe {
+        check!(setup_ring3(), "FerrumOS: ring3 setup failed\n");
+
+        let mut image = alloc::vec![0u8; 0x3000];
+        build_elf_image(HELLO_CODE, false, &mut image);
+
+        // Malformed images are -ENOEXEC, exactly as on Linux.
+        let mut mutated = image.clone();
+        mutated[0] = 0;
+        check!(load_elf(&mutated).err() == Some(-ENOEXEC),
+            "FerrumOS: ELF bad magic accepted\n");
+        mutated.clone_from(&image);
+        mutated[18] = 0xB7; // EM_AARCH64.
+        check!(load_elf(&mutated).err() == Some(-ENOEXEC),
+            "FerrumOS: ELF wrong machine accepted\n");
+        check!(load_elf(&image[..100]).err() == Some(-ENOEXEC),
+            "FerrumOS: ELF truncated image accepted\n");
+        mutated.clone_from(&image);
+        mutated[24..32].copy_from_slice(&0x402000u64.to_le_bytes());
+        check!(load_elf(&mutated).err() == Some(-ENOEXEC),
+            "FerrumOS: ELF entry in data segment accepted\n");
+        mutated.clone_from(&image);
+        mutated[152..160].copy_from_slice(&0x1000u64.to_le_bytes());
+        check!(load_elf(&mutated).err() == Some(-ENOEXEC),
+            "FerrumOS: ELF filesz over memsz accepted\n");
+        mutated.clone_from(&image);
+        mutated[68..72].copy_from_slice(&7u32.to_le_bytes());
+        check!(load_elf(&mutated).err() == Some(-ENOEXEC),
+            "FerrumOS: ELF writable executable segment accepted\n");
+        mutated.clone_from(&image);
+        mutated[120..124].copy_from_slice(&3u32.to_le_bytes());
+        check!(load_elf(&mutated).err() == Some(-ENOEXEC),
+            "FerrumOS: ELF PT_INTERP accepted\n");
+        serial_write("FerrumOS: ELF loader rejects invalid images OK\n");
+
+        // Load the hello program and verify the address space and
+        // initial stack before it runs.
+        let loaded = match load_elf(&image) {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                serial_write("FerrumOS: ELF hello load failed\n");
+                return false;
+            }
+        };
+        check!(loaded.entry == 0x401000 && loaded.text_va == 0x401000
+            && loaded.data_va == 0x402000,
+            "FerrumOS: ELF loaded addresses mismatch\n");
+        check!(read_user_u64(loaded.stack_pointer) == Some(1),
+            "FerrumOS: ELF stack argc mismatch\n");
+        check!(read_user_u64(loaded.stack_pointer + 8)
+                == Some(USER_STACK_TOP - 16),
+            "FerrumOS: ELF stack argv mismatch\n");
+        check!(read_user_u64(loaded.stack_pointer + 16) == Some(0)
+            && read_user_u64(loaded.stack_pointer + 24) == Some(0),
+            "FerrumOS: ELF stack argv envp terminators mismatch\n");
+        let nx = core::ptr::addr_of!(USER_NX_ENABLED).read_volatile();
+        let text_leaf = user_leaf(0x401000).unwrap_or(0);
+        let data_leaf = user_leaf(0x402000).unwrap_or(0);
+        let stack_leaf = user_leaf(USER_STACK_TOP - 4096).unwrap_or(0);
+        let kernel_leaf = user_leaf(0x10_0000).unwrap_or(0);
+        check!(text_leaf & PAGE_USER != 0 && text_leaf & PAGE_WRITABLE == 0,
+            "FerrumOS: ELF text page not user read-only\n");
+        check!(data_leaf & PAGE_USER != 0 && data_leaf & PAGE_WRITABLE != 0,
+            "FerrumOS: ELF data page not user writable\n");
+        check!(stack_leaf & PAGE_USER != 0 && stack_leaf & PAGE_WRITABLE != 0,
+            "FerrumOS: ELF stack page not user writable\n");
+        check!(!nx || (text_leaf & PAGE_NX == 0
+                && data_leaf & PAGE_NX != 0 && stack_leaf & PAGE_NX != 0),
+            "FerrumOS: ELF NX permissions mismatch\n");
+        check!(kernel_leaf & PAGE_PRESENT != 0 && kernel_leaf & PAGE_USER == 0,
+            "FerrumOS: kernel page not supervisor-only\n");
+        check!(user_leaf(USER_STACK_TOP - 8192).is_none(),
+            "FerrumOS: ELF stack guard page mapped\n");
+        serial_write("FerrumOS: ELF page permissions W^X OK\n");
+
+        // Run it in ring 3. Its own checks (CPL, argc, argv, BSS,
+        // write, getpid, -ENOSYS, -EFAULT) all gate exit code 7.
+        let kind = run_user_program(&loaded);
+        let exit_code =
+            core::ptr::addr_of!(ferrum_user_exit_code).read_volatile();
+        serial_write("FerrumOS: ELF ring3 hello kind ");
+        serial_write_u64(kind);
+        serial_write(" exit ");
+        serial_write_u64(exit_code);
+        serial_write(" error ");
+        serial_write_u64(
+            core::ptr::addr_of!(ferrum_user_fault_error).read_volatile());
+        serial_write(" cr2 ");
+        serial_write_u64(core::ptr::addr_of!(ferrum_fault_cr2).read_volatile());
+        serial_write("\n");
+        check!(kind == 1 && exit_code == 7,
+            "FerrumOS: ELF ring3 hello exit mismatch\n");
+        check!(read_user_u64(0x402040) == Some(42),
+            "FerrumOS: ELF data counter mismatch after run\n");
+        check!(read_user_u64(0x402048) == Some(0),
+            "FerrumOS: ELF BSS not zero after run\n");
+        serial_write("FerrumOS: ELF ring3 hello exit 7 OK\n");
+
+        // The same program as ET_DYN loads at the bias and runs.
+        build_elf_image(HELLO_CODE, true, &mut image);
+        let loaded = match load_elf(&image) {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                serial_write("FerrumOS: ELF ET_DYN load failed\n");
+                return false;
+            }
+        };
+        check!(loaded.entry == 0x401000,
+            "FerrumOS: ELF ET_DYN entry mismatch\n");
+        let kind = run_user_program(&loaded);
+        let exit_code =
+            core::ptr::addr_of!(ferrum_user_exit_code).read_volatile();
+        check!(kind == 1 && exit_code == 7,
+            "FerrumOS: ELF ET_DYN run mismatch\n");
+        serial_write("FerrumOS: ELF ET_DYN load bias OK\n");
+
+        // Isolation: writing the RX text page faults with
+        // present + write + user error bits, CR2 at the text page.
+        build_elf_image(FAULT_TEXT_CODE, false, &mut image);
+        let loaded = match load_elf(&image) {
+            Ok(loaded) => loaded,
+            Err(_) => return false,
+        };
+        let kind = run_user_program(&loaded);
+        let error =
+            core::ptr::addr_of!(ferrum_user_fault_error).read_volatile();
+        let cr2 = core::ptr::addr_of!(ferrum_fault_cr2).read_volatile();
+        check!(kind == 2 && cr2 == 0x401000 && error & 0x7 == 0x7,
+            "FerrumOS: ring3 text write fault mismatch\n");
+        serial_write("FerrumOS: ring3 write to RX text SIGSEGV OK\n");
+
+        // Isolation: reading a supervisor page faults present +
+        // user, no write bit.
+        build_elf_image(FAULT_KERNEL_CODE, false, &mut image);
+        let loaded = match load_elf(&image) {
+            Ok(loaded) => loaded,
+            Err(_) => return false,
+        };
+        let kind = run_user_program(&loaded);
+        let error =
+            core::ptr::addr_of!(ferrum_user_fault_error).read_volatile();
+        let cr2 = core::ptr::addr_of!(ferrum_fault_cr2).read_volatile();
+        check!(kind == 2 && cr2 == 0x10_0000 && error & 0x7 == 0x5,
+            "FerrumOS: ring3 kernel read fault mismatch\n");
+        serial_write("FerrumOS: ring3 read kernel page SIGSEGV OK\n");
+
+        // Isolation: cli in ring 3 raises #GP, program killed.
+        build_elf_image(FAULT_CLI_CODE, false, &mut image);
+        let loaded = match load_elf(&image) {
+            Ok(loaded) => loaded,
+            Err(_) => return false,
+        };
+        let kind = run_user_program(&loaded);
+        check!(kind == 3,
+            "FerrumOS: ring3 privileged instruction not #GP\n");
+        serial_write("FerrumOS: ring3 privileged instruction #GP OK\n");
+
+        // The kernel is unharmed after killing three programs.
+        let boxed = alloc::boxed::Box::new(0x0220_0220_0220_0220u64);
+        check!(*boxed == 0x0220_0220_0220_0220
+            && sys(SYS_GETPID, 0, 0, 0) == 1,
+            "FerrumOS: kernel damaged after ring3 faults\n");
+        drop(boxed);
+        serial_write("FerrumOS: unit-022 verified\n");
+        true
+    }
+}
+
 /// Write a null-terminated UTF-16 string to the UEFI console.
 fn console_write(system_table: *mut EfiSystemTable, text: &[u16]) {
     unsafe {
@@ -6123,6 +7403,10 @@ pub extern "efiapi" fn efi_main(
         halt_loop()
     }
     if !coreutils_check() {
+        debug_exit(0x11);
+        halt_loop()
+    }
+    if !elf_ring3_check() {
         debug_exit(0x11);
         halt_loop()
     }
