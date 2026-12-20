@@ -24,10 +24,8 @@ Branch: exact-linux-tree. The old 35-unit work stays on main, untouched.
 
 ## Next
 
-- init/ — start_kernel, joins everything. User approved starting
-  this folder on 2026-12-20 (plan: start_kernel joining boot and
-  kernel folders, banner, delay calibration, idle loop; do_mounts
-  and initramfs parked until fs/ and mm/ exist).
+- kernel/ — scheduler, process, signals. New top-level folder: needs
+  the user's yes before starting.
 
 ## Order of work
 
@@ -65,11 +63,13 @@ CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 |---|---|---|
 | arch/x86/boot/ | 862285c | G1-G5, verify 3x (build, clippy, QEMU boot) |
 | arch/x86/kernel/ | eb9b22a | G1-G5, verify 3x (build, clippy, QEMU boot) |
+| init/ | 7e83f87 | G1-G5, verify 3x (build, clippy, QEMU boot); do_mounts/initramfs parked |
 
 ## Parked
 
 | folder | reason | what would unblock it |
 |---|---|---|
+| init/ do_mounts + initramfs | fs/, mm/ and usr/ do not exist yet | those folders done |
 
 ## Skipped
 
@@ -90,6 +90,7 @@ CPUs (we build x86_64 only), drivers/ for hardware we do not have.
 
 - 2026-12-20 branch exact-linux-tree created, all old files deleted (2a05100), fresh start
 - 2026-12-20 rewritten files deleted at user order; only AGENTS.md and PROGRESS.md remain
+- 2026-12-20 init/ done (7e83f87), QEMU boot verified 3x
 - 2026-12-20 arch/x86/boot/ done (862285c), QEMU boot verified 3x
 - 2026-12-20 arch/x86/kernel/ done (eb9b22a), own GDT/IDT, PIC/PIT timer
   interrupts delivered in QEMU, verify 3x
@@ -4734,7 +4735,7 @@ linux-7.3.10/
 │       └── interface/
 │           ├── hvm/
 │           └── io/
-├── init/
+├── init/ ✓
 ├── io_uring/
 ├── ipc/
 ├── kernel/
